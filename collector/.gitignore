@@ -1,0 +1,7 @@
+.env
+.work/
+data/
+*.sqlite*
+*.exe
+/wa-reactions
+vendor/

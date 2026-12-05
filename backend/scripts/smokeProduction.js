@@ -12,9 +12,6 @@ dotenv.config({
 });
 
 const User = require('../models/User');
-const UserInventory = require('../models/UserInventory');
-const CritterSpecies = require('../models/CritterSpecies');
-const PetItem = require('../models/PetItem');
 const Loan = require('../models/Loan');
 const InsurancePolicy = require('../models/InsurancePolicy');
 const Stake = require('../models/Stake');
@@ -29,8 +26,6 @@ const runId = `smoke_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 
 const state = {
   userId: null,
-  createdSpecies: [],
-  createdPetItems: [],
   marketSymbol: null
 };
 
@@ -72,29 +67,6 @@ async function step(name, fn) {
   }
 }
 
-async function ensureFixtures() {
-  const species = await CritterSpecies.create({
-    species: runId,
-    description: 'Smoke test species',
-    baseRarity: 'Common',
-    foodPreferences: [],
-    playPreferences: [],
-    cosmeticsAvailable: []
-  });
-  state.createdSpecies.push(species._id);
-
-  const petItem = await PetItem.create({
-    _id: `${runId}_food`,
-    name: 'Smoke Treat',
-    type: 'food',
-    price: 5,
-    currency: 'petCoins',
-    effect: { affectionBonus: 1, expBonus: 1 }
-  });
-  state.createdPetItems.push(petItem._id);
-
-}
-
 async function createSmokeUser() {
   const password = crypto.randomBytes(12).toString('hex');
   const user = await User.create({
@@ -103,20 +75,9 @@ async function createSmokeUser() {
     password: await bcrypt.hash(password, 10),
     emailVerified: true,
     status: 'active',
-    balance: 1000000,
-    publicProfileCreated: true
+    balance: 1000000
   });
   state.userId = user._id;
-
-  await UserInventory.create({
-    userId: user._id,
-    resources: {
-      coins: 10000,
-      food: {},
-      toys: {}
-    },
-    shards: 0
-  });
 
   return jwt.sign({ id: user._id }, JWT_SECRET, { expiresIn: '30m' });
 }
@@ -124,15 +85,12 @@ async function createSmokeUser() {
 async function cleanup() {
   await Promise.allSettled([
     state.userId ? User.deleteOne({ _id: state.userId }) : null,
-    state.userId ? UserInventory.deleteOne({ userId: state.userId }) : null,
     state.userId ? Loan.deleteMany({ user: state.userId }) : null,
     state.userId ? InsurancePolicy.deleteMany({ user: state.userId }) : null,
     state.userId ? Stake.deleteMany({ user: state.userId }) : null,
     state.userId ? UserCard.deleteMany({ user: state.userId }) : null,
     Guild.deleteMany({ name: runId }),
-    Auction.deleteMany({ title: runId }),
-    CritterSpecies.deleteMany({ _id: { $in: state.createdSpecies } }),
-    PetItem.deleteMany({ _id: { $in: state.createdPetItems } })
+    Auction.deleteMany({ title: runId })
   ]);
 }
 
@@ -141,7 +99,6 @@ async function main() {
   requireEnv('JWT_SECRET', JWT_SECRET);
 
   await mongoose.connect(MONGO_URI);
-  await ensureFixtures();
   const token = await createSmokeUser();
 
   try {
@@ -167,7 +124,6 @@ async function main() {
       userChoice: 'rock'
     }));
 
-    await step('click frenzy', () => request('POST', '/api/games/click-frenzy', token, { clicks: 1, emoji: '🐭' }));
     const puzzles = await step('puzzle rush public payload', () => request('GET', '/api/games/puzzle-rush', token, null));
     if (JSON.stringify(puzzles.json).includes('solution')) throw new Error('Puzzle Rush response leaked solution data');
     const memory = puzzles.json?.puzzles?.find(puzzle => puzzle.type === 'memory');
@@ -211,19 +167,6 @@ async function main() {
       startingBid: 100,
       durationHours: 1
     }, [200, 201]));
-
-    await step('gacha rejects negative count', () => request('POST', '/api/gacha/spin', token, {
-      pool: 'basic',
-      count: -5
-    }, [400]));
-    await step('pet shop rejects negative qty', () => request('POST', '/api/shop/buy', token, {
-      itemId: `${runId}_food`,
-      qty: -5
-    }, [400]));
-    await step('pet shop buy', () => request('POST', '/api/shop/buy', token, {
-      itemId: `${runId}_food`,
-      qty: 1
-    }));
 
     console.log('Smoke test completed successfully.');
   } finally {

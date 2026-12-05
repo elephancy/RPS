@@ -7,15 +7,23 @@ const {
   spinSpinner12,
   spinSpinnerDaily,
   spinSpinnerWeekly,
-  getFrenzyStats,
-  playFrenzy,
   playCasino,
   playCrash,
+  startCrash,
+  cashOutCrash,
+  getCrashHistory,
   playHigherLower,
   playDiceDuel,
   playBotRace,
-  getDailyArcade,
-  solveDailyArcade,
+  retiredDailyArcade,
+  playPlinko,
+  getActiveTower,
+  startTower,
+  stepTower,
+  cashOutTower,
+  getNextPuzzle,
+  solvePuzzle,
+  getPuzzleStats,
   getBlackjackState,
   startBlackjack,
   hitBlackjack,
@@ -40,16 +48,24 @@ router.post(   '/spinner12',      authenticate, spinSpinner12);
 router.post(   '/spinnerDaily',   authenticate, spinSpinnerDaily);
 router.post(   '/spinnerWeekly',  authenticate, spinSpinnerWeekly);
 
-router.get(    '/click-frenzy',   authenticate, getFrenzyStats);
-router.post(   '/click-frenzy',   authenticate, playFrenzy);
-
 router.post(   '/casino',         authenticate, playCasino);
 router.post(   '/crash',          authenticate, playCrash);
+router.post(   '/crash/start',    authenticate, startCrash);
+router.post(   '/crash/cashout',  authenticate, cashOutCrash);
+router.get(    '/crash/history',  authenticate, getCrashHistory);
 router.post(   '/higher-lower',   authenticate, playHigherLower);
 router.post(   '/dice-duel',      authenticate, playDiceDuel);
 router.post(   '/bot-race',       authenticate, playBotRace);
-router.get(    '/daily-arcade',   authenticate, getDailyArcade);
-router.post(   '/daily-arcade/solve', authenticate, solveDailyArcade);
+router.post(   '/plinko',         authenticate, playPlinko);
+router.get(    '/tower/active',   authenticate, getActiveTower);
+router.post(   '/tower/start',    authenticate, startTower);
+router.post(   '/tower/step',     authenticate, stepTower);
+router.post(   '/tower/cashout',  authenticate, cashOutTower);
+router.get(    '/puzzles/next',   authenticate, getNextPuzzle);
+router.post(   '/puzzles/solve',  authenticate, solvePuzzle);
+router.get(    '/puzzles/stats',  authenticate, getPuzzleStats);
+router.get(    '/daily-arcade',   authenticate, retiredDailyArcade);
+router.post(   '/daily-arcade/solve', authenticate, retiredDailyArcade);
 router.get(    '/blackjack',      authenticate, getBlackjackState);
 router.post(   '/blackjack/start', authenticate, startBlackjack);
 router.post(   '/blackjack/hit',   authenticate, hitBlackjack);

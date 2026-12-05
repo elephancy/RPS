@@ -7,6 +7,7 @@ const router = express.Router();
 router.get('/', authenticate, economy.getEconomyOverview);
 
 router.post('/cards/open-pack', authenticate, economy.openCardPack);
+router.post('/starter-pack', authenticate, economy.claimStarterPack);
 router.post('/cards/upgrade', authenticate, economy.upgradeCard);
 router.post('/craft', authenticate, economy.craft);
 

@@ -1,3 +1,5 @@
+const mongoose = require('mongoose');
+const UserHistory = require('../models/UserHistory');
 const Service = require("../models/Service");
 const User = require("../models/User");
 const { positiveMoney } = require('../utils/inputValidation');
@@ -130,54 +132,50 @@ exports.getMyHistory = async (req, res) => {
 
 
 exports.buyService = async (req, res) => {
+  let lockedPrice;
   try {
-    const service = await Service.findById(req.params.serviceId)
-    .populate("provider")
-    .populate("buyer", "username profileImage");
+    const service = await mongoose.connection.transaction(async session => {
+      const listing = await Service.findById(req.params.serviceId).session(session);
+      if (!listing?.provider) throw Object.assign(new Error('Service not found'), { status: 404 });
+      if (listing.provider.equals(req.user.id)) {
+        throw Object.assign(new Error('You cannot buy your own service.'), { status: 400 });
+      }
+      if (listing.buyer) throw Object.assign(new Error('Service already purchased.'), { status: 400 });
+      lockedPrice ??= listing.price;
+      if (listing.price !== lockedPrice) {
+        throw Object.assign(new Error('Service price changed during purchase.'), { status: 409 });
+      }
+      const price = lockedPrice;
+      if (!Number.isFinite(price) || price <= 0) {
+        throw Object.assign(new Error('Invalid service price.'), { status: 400 });
+      }
 
-    if (!service) return res.status(404).json({ message: "Service not found" });
-    if (service.provider._id.equals(req.user.id)) {
-      return res.status(400).json({ message: "You cannot buy your own service." });
-    }
-    if (service.buyer) return res.status(400).json({ message: "Service already purchased." });
-    if (!Number.isFinite(service.price) || service.price <= 0) {
-      return res.status(400).json({ message: "Invalid service price." });
-    }
+      const purchased = await Service.findOneAndUpdate(
+        { _id: listing._id, buyer: null, provider: listing.provider, price },
+        { $set: { buyer: req.user.id, purchasedAt: new Date() } },
+        { session, returnDocument: 'after' }
+      );
+      if (!purchased) throw Object.assign(new Error('Service changed during purchase.'), { status: 409 });
 
-    const debit = await User.updateOne(
-      { _id: req.user.id, balance: { $gte: service.price } },
-      { $inc: { balance: -service.price } }
-    );
-    if (debit.modifiedCount !== 1) {
-      return res.status(400).json({ message: "Insufficient balance." });
-    }
-
-    const purchased = await Service.findOneAndUpdate(
-      { _id: service._id, buyer: null },
-      { $set: { buyer: req.user.id, purchasedAt: new Date() } },
-      { new: true }
-    )
-      .populate("provider")
-      .populate("buyer", "username profileImage");
-
-    if (!purchased) {
-      await User.findByIdAndUpdate(req.user.id, { $inc: { balance: service.price } });
-      return res.status(409).json({ message: "Service already purchased." });
-    }
-
-    await User.findByIdAndUpdate(service.provider._id, { $inc: { balance: service.price } });
-
-    console.log("After purchase:", {
-      serviceId: purchased._id,
-      buyer: purchased.buyer,
-      provider: service.provider._id,
-      price: service.price
+      const debit = await User.updateOne(
+        { _id: req.user.id, balance: { $gte: price } },
+        { $inc: { balance: -price } },
+        { session }
+      );
+      if (debit.modifiedCount !== 1) throw Object.assign(new Error('Insufficient balance.'), { status: 400 });
+      const credit = await User.updateOne({ _id: listing.provider }, { $inc: { balance: price } }, { session });
+      if (credit.modifiedCount !== 1) throw Object.assign(new Error('Provider not found.'), { status: 404 });
+      await UserHistory.create([{
+        user: req.user.id, kind: 'purchase', payload: { service: purchased._id, provider: listing.provider, price },
+      }], { session });
+      await purchased.populate({ path: 'provider', select: 'username profileImage', options: { session } });
+      await purchased.populate({ path: 'buyer', select: 'username profileImage', options: { session } });
+      return purchased;
     });
-
-    res.json({ message: "Service purchased successfully", service: purchased });
+    return res.json({ message: 'Service purchased successfully', service });
   } catch (err) {
-    console.error("Buy service error:", err);
-    res.status(500).json({ message: "Server error" });
+    if (!err.status) console.error('Buy service error:', err);
+    return res.status(err.status || 500).json({ message: err.status ? err.message : 'Server error' });
   }
 };
 

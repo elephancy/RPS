@@ -1,393 +1,429 @@
-import React, { useEffect, useState, useCallback } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { useAuth } from '../../context/AuthContext'
 import { API_BASE } from '../../api'
 import toast from 'react-hot-toast'
-import { Sparkles, Save, Trash2 } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { RotateCcw, Save, Shield, Trash2 } from 'lucide-react'
+import QuickBetBar from '../../components/QuickBetBar'
+import RollingBalance from '../../components/RollingBalance'
+import { MineBombIcon, MineGemIcon } from '../../components/SvgSymbols'
 import { ActionButton, PageFrame, PageHero, StatCard } from '../../components/ui/page'
-
+import soundEngine from '../../utils/soundEngine'
 
 const LS_LAST = 'minefield.last'
 const LS_PRESETS = 'minefield.presets'
-const readPresets = () => {
-  try { return JSON.parse(localStorage.getItem(LS_PRESETS) || '[]') } catch { return [] }
+const DEFAULT_BOARD = { rows: 5, cols: 5, mines: 5 }
+const BOARD_SIZES = [3, 5, 7]
+const MINE_COUNTS = [3, 5, 8, 12]
+
+function readSaved(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem(key)) ?? fallback
+  } catch {
+    return fallback
+  }
 }
-const writePresets = (arr) => {
-  try { localStorage.setItem(LS_PRESETS, JSON.stringify(arr)) } catch {}
-}
-const readLast = () => {
-  try { return JSON.parse(localStorage.getItem(LS_LAST) || 'null') } catch { return null }
-}
-const writeLast = (p) => {
-  try { localStorage.setItem(LS_LAST, JSON.stringify(p)) } catch {}
+
+function writeSaved(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value))
+  } catch {}
 }
 
 export default function Minefield() {
-  const { token, refreshUser, user } = useAuth()
-
-  const [rows, setRows] = useState(8)
-  const [cols, setCols] = useState(8)
-  const [mines, setMines] = useState(10)
-  const totalCells = rows * cols
-
-  const [presets, setPresets] = useState(readPresets())
+  const { token, syncBalance, refreshUser, user } = useAuth()
+  const [board, setBoard] = useState(() => readSaved(LS_LAST, DEFAULT_BOARD))
+  const [presets, setPresets] = useState(() => readSaved(LS_PRESETS, []))
   const [presetName, setPresetName] = useState('')
-  const [activePreset, setActivePreset] = useState(null)
+  const [draftBet, setDraftBet] = useState('100')
+  const [lastBet, setLastBet] = useState(null)
+  const [round, setRound] = useState(null)
+  const [pending, setPending] = useState(false)
+  const [restoring, setRestoring] = useState(true)
+  const [restoreError, setRestoreError] = useState('')
+  const [reload, setReload] = useState(0)
+  const [confirmForfeit, setConfirmForfeit] = useState(false)
+  const pendingRef = useRef(false)
 
-  const [sessionId, setSessionId] = useState(null)
-  const [revealedCells, setRevealedCells] = useState([])
-  const [mineCells, setMineCells] = useState([])
-  const [safeCount, setSafeCount] = useState(0)
-  const [extraSafeClicks, setExtraSafeClicks] = useState(0)
-  const [mineReduction, setMineReduction] = useState(0)
-  const [sessionMinesCount, setSessionMinesCount] = useState(null)
-  const [gameOver, setGameOver] = useState(false)
-  const [cashedOut, setCashedOut] = useState(false)
-  const [explodedCell, setExplodedCell] = useState(null)
-
-  const [nextRaw, setNextRaw] = useState(0)
-  const [lastCashReward, setLastCashReward] = useState(0)
-
-  const [draftBet, setDraftBet] = useState(100)
-
-  const slidersDisabled = !!sessionId && !gameOver && !cashedOut
-  const gridDisabled    = !!sessionId && (gameOver || cashedOut)
+  const { rows, cols, mines } = board
+  const totalCells = rows * cols
+  const active = round?.status === 'active'
+  const unavailable = restoring || Boolean(restoreError)
+  const slidersDisabled = active || pending || unavailable
+  const boardRows = round?.rows ?? rows
+  const boardCols = round?.cols ?? cols
+  const { safeCount = 0, currentMultiplier = 1, nextRaw = 0, nextMultiplier, nextPotentialReward } = round ?? {}
 
   useEffect(() => {
-    const last = readLast()
-    if (last?.rows && last?.cols) {
-      setRows(last.rows); setCols(last.cols)
-      if (last.mines) setMines(Math.min(last.mines, last.rows * last.cols - 1))
-      if (last.name) setActivePreset(last.name)
-    }
-  }, [])
+    if (!token) return
+    const controller = new AbortController()
+    setRestoring(true)
+    setRestoreError('')
+    fetch(`${API_BASE}/api/games/minefield/active`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal,
+    }).then(async res => {
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.message || 'Could not load Minefield')
+      if (controller.signal.aborted) return
+      setConfirmForfeit(false)
+      setRound(data.active ? { ...data, status: 'active', nextRaw: data.potentialReward } : null)
+      if (data.active) {
+        setBoard(current => current.rows === data.rows && current.cols === data.cols && current.mines === data.minesCount
+          ? current
+          : { rows: data.rows, cols: data.cols, mines: data.minesCount })
+        setDraftBet(String(data.betAmount))
+        setLastBet(data.betAmount)
+      }
+    }).catch(error => {
+      if (!controller.signal.aborted) setRestoreError(error.message)
+    }).finally(() => {
+      if (!controller.signal.aborted) setRestoring(false)
+    })
+    return () => controller.abort()
+  }, [token, reload])
 
-  const buffMultiplier = (user?.inventory || [])
-    .filter(e => e.item?.effectType === 'reward-multiplier')
-    .map(e => Number(e.item.effectValue) || 1)
-    .reduce((a, b) => a * b, 1)
-
-  const startGame = useCallback(async (betOverride) => {
-    const bet = typeof betOverride === 'number' ? betOverride : draftBet
-    if (bet <= 0) return toast.error('Bet must be ≥ 1')
-
+  const request = useCallback(async (action, body) => {
     try {
-      const res  = await fetch(`${API_BASE}/api/games/minefield/start`, {
+      const res = await fetch(`${API_BASE}/api/games/minefield/${action}`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ betAmount: bet, rows, cols, mines }),
+        body: JSON.stringify(body),
       })
       const json = await res.json()
-      if (!res.ok) return toast.error(json.message)
-
-      setExtraSafeClicks(json.extraSafeClicks || 0)
-      setMineReduction(json.mineReduction || 0)
-      setSessionMinesCount(json.minesCount)
-      setSessionId(json.sessionId)
-      setRevealedCells([])
-      setMineCells([])
-      setSafeCount(0)
-      setNextRaw(0)
-      setLastCashReward(0)
-      setGameOver(false)
-      setCashedOut(false)
-      setExplodedCell(null)
-
-      await refreshUser()
-    } catch {
-      toast.error('Network error starting game')
+      if (!res.ok) throw Object.assign(new Error(json?.message || 'Minefield action failed'), { status: res.status })
+      syncBalance(json.balance, json.winStreak == null ? null : { winStreak: json.winStreak })
+      return json
+    } catch (error) {
+      if (!error.status || error.status >= 500 || error.status === 409 || (action !== 'start' && (
+        error.status === 404 || ['Round already ended', 'Cell already revealed'].includes(error.message)
+      ))) {
+        setRestoring(true)
+        setReload(value => value + 1)
+        void refreshUser({ silent: true })
+      }
+      throw error
     }
-  }, [cols, draftBet, mines, refreshUser, rows, token])
+  }, [refreshUser, syncBalance, token])
+
+  const runAction = useCallback(async (action) => {
+    if (pendingRef.current || unavailable) return
+    pendingRef.current = true
+    setPending(true)
+    try {
+      await action()
+    } catch (err) {
+      toast.error(err.message)
+    } finally {
+      pendingRef.current = false
+      setPending(false)
+    }
+  }, [unavailable])
+
+  const startGame = useCallback(() => runAction(async () => {
+    const betAmount = Number(draftBet)
+    if (!Number.isInteger(betAmount) || betAmount < 1 || betAmount > 100000) {
+      throw new Error('Enter a whole-coin stake from 1 to 100,000.')
+    }
+    const json = await request('start', { betAmount, rows, cols, mines })
+    setConfirmForfeit(false)
+    setLastBet(betAmount)
+    setRound({
+      ...json,
+      rows,
+      cols,
+      status: 'active',
+      revealedCells: [],
+      shieldedMines: [],
+      safeCount: 0,
+      nextRaw: betAmount,
+    })
+  }), [cols, draftBet, mines, request, rows, runAction])
+
+  const settleRound = useCallback(async (sessionId, multiplier, cleared) => {
+    const json = await request('cashout', { sessionId })
+    setConfirmForfeit(false)
+    setRound(current => ({ ...current, status: 'cashedOut', reward: json.reward, mines: json.mines ?? [] }))
+    soundEngine.win(multiplier >= 2.5)
+    toast.success(`${cleared ? 'Field cleared!' : 'Cashed out!'} +${json.reward.toLocaleString()} coins`)
+  }, [request])
+
+  const cashOut = useCallback(() => {
+    if (!active || safeCount === 0) return
+    return runAction(() => settleRound(round.sessionId, currentMultiplier, false))
+  }, [active, currentMultiplier, round?.sessionId, runAction, safeCount, settleRound])
+
+  const canStart = !active || round.revealedCells.length === 0
 
   useEffect(() => {
-    const onKey = (e) => {
-      if (e.key.toLowerCase() === 'r') {
-        if (!sessionId) return
-        startGame(draftBet)
-      }
+    const onKey = (event) => {
+      if (event.repeat || event.altKey || event.ctrlKey || event.metaKey ||
+          event.target.closest?.('input, textarea, select, [contenteditable]')) return
+      const key = event.key.toLowerCase()
+      if (key === 'c' && active && safeCount > 0) cashOut()
+      if (key === 'r' && round && canStart) startGame()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [sessionId, draftBet, startGame])
+  }, [active, canStart, cashOut, round, safeCount, startGame])
 
-  const handleClick = async (id) => {
-    if (!sessionId || gameOver || cashedOut) return
-    try {
-      const res  = await fetch(`${API_BASE}/api/games/minefield/reveal`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ sessionId, cellIndex: id }),
-      })
-      const json = await res.json()
-      if (!res.ok) return toast.error(json.message)
-
+  const revealCell = (id) => {
+    if (!active || round.revealedCells.includes(id)) return
+    return runAction(async () => {
+      const json = await request('reveal', { sessionId: round.sessionId, cellIndex: id })
       if (json.exploded) {
-        setExplodedCell(id)
-        setMineCells(json.mines)
-        setGameOver(true)
-        await refreshUser()
-      } else {
-        setSafeCount(json.safeCount)
-        if (json.extraSafeClicks != null) setExtraSafeClicks(json.extraSafeClicks)
-        setNextRaw(json.potentialReward)
-        if (sessionMinesCount != null && json.safeCount >= totalCells - sessionMinesCount) {
-          await handleCashOut(true)
-          toast.success(`🎉 Solved it! You earned ${lastCashReward || json.potentialReward} coins.`)
-        } else {
-          setRevealedCells(rc => [...rc, id])
-        }
+        setConfirmForfeit(false)
+        setRound(current => ({ ...current, status: 'exploded', explodedCell: id, mines: json.mines }))
+        soundEngine.explode()
+        return
       }
-    } catch {
-      toast.error('Network error revealing cell')
-    }
+      setRound(current => ({
+        ...current,
+        revealedCells: [...current.revealedCells, id],
+        safeCount: json.safeCount,
+        shieldedMines: json.shieldedMines,
+        extraSafeClicks: json.extraSafeClicks ?? current.extraSafeClicks,
+        currentMultiplier: json.currentMultiplier,
+        nextRaw: json.potentialReward,
+        nextMultiplier: json.nextMultiplier,
+        nextPotentialReward: json.nextPotentialReward,
+      }))
+      if (json.shieldedMines.includes(id)) soundEngine.chip()
+      else soundEngine.gemStep(json.safeCount)
+      if (json.cleared) {
+        await settleRound(round.sessionId, json.currentMultiplier, true)
+      }
+    })
   }
 
-  const handleCashOut = async (silent = false) => {
-    if (!sessionId || gameOver || cashedOut) return
-    try {
-      const res  = await fetch(`${API_BASE}/api/games/minefield/cashout`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ sessionId }),
-      })
-      const json = await res.json()
-      if (!res.ok) throw new Error(json.message)
-
-      setCashedOut(true)
-      setLastCashReward(json.reward)
-      if (!silent) toast.success(`✅ You cashed out ${json.reward} coins!`)
-      await refreshUser()
-    } catch (err) {
-      toast.error(err.message)
-    }
+  const selectSize = (size) => {
+    setBoard({ rows: size, cols: size, mines: Math.min(mines, size * size - 1) })
   }
 
-  const clampMines = (r, c) => {
-    const max = r * c - 1
-    setMines(m => Math.max(2, Math.min(m, max)))
-  }
+  const selectMines = (count) => setBoard({ rows, cols, mines: count })
 
-  const applyPreset = useCallback((p) => {
-    setRows(p.rows); setCols(p.cols)
-    setMines(Math.min(p.mines, p.rows * p.cols - 1))
-    setActivePreset(p.name || `${p.rows}×${p.cols}-${p.mines}`)
-    writeLast(p)
-    toast.success(`Preset "${p.name}" applied`)
-  }, [])
+  const applyPreset = (preset) => {
+    setBoard(preset)
+    writeSaved(LS_LAST, preset)
+  }
 
   const savePreset = () => {
     const name = presetName.trim()
     if (!name) return toast.error('Name your preset')
-    const p = { name, rows, cols, mines }
-    const arr = readPresets().filter(x => x.name !== name)
-    arr.push(p)
-    writePresets(arr)
-    setPresets(arr)
-    setActivePreset(name)
-    writeLast(p)
+    const preset = { name, rows, cols, mines }
+    const next = [...presets.filter(item => item.name !== name), preset]
+    writeSaved(LS_PRESETS, next)
+    setPresets(next)
+    applyPreset(preset)
     setPresetName('')
     toast.success('Preset saved')
   }
 
   const deletePreset = (name) => {
-    const arr = readPresets().filter(x => x.name !== name)
-    writePresets(arr)
-    setPresets(arr)
-    if (activePreset === name) setActivePreset(null)
+    const next = presets.filter(item => item.name !== name)
+    writeSaved(LS_PRESETS, next)
+    setPresets(next)
+    if (board.name === name) {
+      const custom = { rows, cols, mines }
+      setBoard(custom)
+      writeSaved(LS_LAST, custom)
+    }
     toast.success('Preset deleted')
   }
 
   return (
     <PageFrame className="bg-[radial-gradient(circle_at_18%_5%,rgba(244,63,94,0.14),transparent_32%),radial-gradient(circle_at_88%_2%,rgba(16,185,129,0.11),transparent_32%),linear-gradient(180deg,#04070f_0%,#09090b_55%,#020202_100%)]">
+      <style>{`
+        @keyframes minefield-gem-flip {
+          from { opacity: 0; transform: perspective(160px) rotateY(-80deg) scale(0.75); }
+          70% { opacity: 1; transform: perspective(160px) rotateY(8deg) scale(1.12); }
+          to { opacity: 1; transform: perspective(160px) rotateY(0) scale(1); }
+        }
+      `}</style>
       <PageHero
         title="Minefield"
-        description="Choose a board, set a stake, reveal safe cells, and cash out before the field turns against you."
-        actions={(
-          <>
-            <StatCard label="Balance" value={`${Number(user?.balance || 0).toLocaleString()} coins`} tone="text-cyan-100" />
-            <StatCard label="Preset" value={activePreset || 'Custom'} tone="text-amber-100" />
-          </>
-        )}
+        description="Reveal safe tiles to raise your payout, then cash out before you hit a mine."
+        actions={<StatCard label="Balance" value={<RollingBalance value={user?.balance} />} tone="text-emerald-100" />}
       />
-      <div className="mb-4 rounded-[28px] border border-white/10 bg-white/[0.05] p-4 text-sm text-white/65 backdrop-blur-xl">
-        Need ideas? Check <Link to="/bets" className="text-pink-200 underline underline-offset-4">active bets</Link>.
-      </div>
-
-      <section className="mb-5 rounded-[32px] border border-white/10 bg-white/[0.05] p-5 shadow-xl backdrop-blur-xl">
-      <div className="mb-4 flex items-center gap-2 text-sm text-white/70">
-        <Sparkles size={16} className="text-yellow-300" />
-        Active preset: <strong className="text-yellow-200">{activePreset || 'Custom'}</strong>
-      </div>
-      <div className="grid grid-cols-1 gap-6 sm:grid-cols-3">
-        <div className="flex flex-col">
-          <label className="mb-1 font-medium">Rows: {rows}</label>
-          <input
-            type="range" min={3} max={12} value={rows} disabled={slidersDisabled}
-            onChange={e => { const v = +e.target.value; setRows(v); clampMines(v, cols) }}
-            className="accent-purple-500"
-          />
-        </div>
-        <div className="flex flex-col">
-          <label className="mb-1 font-medium">Cols: {cols}</label>
-          <input
-            type="range" min={3} max={12} value={cols} disabled={slidersDisabled}
-            onChange={e => { const v = +e.target.value; setCols(v); clampMines(rows, v) }}
-            className="accent-purple-500"
-          />
-        </div>
-        <div className="flex flex-col">
-          <label className="mb-1 font-medium">Mines: {mines}</label>
-          <input
-            type="range" min={2} max={totalCells - 1} value={mines} disabled={slidersDisabled}
-            onChange={e => setMines(+e.target.value)}
-            className="accent-rose-500"
-          />
-        </div>
-      </div>
-      <div className="mt-5 rounded-[24px] border border-white/10 bg-black/20 p-4">
-        <div className="flex flex-col gap-3">
-          <div className="flex gap-2">
-            <input
-              className="w-full rounded-2xl border border-white/10 bg-black/20 px-4 py-3 text-white outline-hidden focus:border-cyan-200/35"
-              placeholder="Save current as preset name"
-              value={presetName}
-              onChange={(e) => setPresetName(e.target.value)}
-            />
-            <button
-              className="btn-primary px-3 py-2"
-              onClick={savePreset}
-              title="Save preset"
-            >
-              <Save size={16} /> Save
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between mt-1">
-            <span className="text-sm text-white/70">Your presets</span>
-            <span className="text-xs text-white/40">{presets.length} total</span>
-          </div>
-
-          <div className="flex gap-2 overflow-x-auto no-scrollbar py-1">
-            {presets.length === 0 && (
-              <span className="text-sm text-white/50">No presets yet.</span>
-            )}
-            {presets.map((p) => {
-              const isActive = activePreset === p.name
-              return (
-                <div
-                  key={p.name}
-                  className={`flex items-center gap-1 pl-2 pr-1 py-1 rounded-xl border text-sm
-                    ${isActive ? 'bg-yellow-500/20 border-yellow-400/40' : 'bg-white/5 border-white/10'}
-                  `}
+      <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)]">
+        <section aria-label="Round setup" className="space-y-5 rounded-3xl border border-white/10 bg-white/5 p-4 sm:p-5">
+          <fieldset disabled={slidersDisabled}>
+            <legend className="mb-2 text-sm font-semibold">Square board</legend>
+            <div className="grid grid-cols-3 gap-2">
+              {BOARD_SIZES.map(size => (
+                <ActionButton
+                  key={size}
+                  aria-pressed={rows === size && cols === size}
+                  onClick={() => selectSize(size)}
+                  variant={rows === size && cols === size ? 'emerald' : 'default'}
+                  className="px-2"
                 >
-                  <button
-                    className="px-1.5 py-0.5 rounded-sm hover:bg-white/10"
-                    onClick={() => applyPreset(p)}
-                    title={`${p.rows}×${p.cols}, ${p.mines} mines`}
-                  >
-                    {p.name} <span className="text-white/50">({p.rows}×{p.cols}, {p.mines})</span>
+                  {size}×{size}
+                </ActionButton>
+              ))}
+            </div>
+            {rows !== cols || !BOARD_SIZES.includes(rows) ? (
+              <p className="mt-2 text-xs text-white/65">Custom board · {rows}×{cols}</p>
+            ) : null}
+          </fieldset>
+
+          <fieldset disabled={slidersDisabled}>
+            <legend className="mb-2 text-sm font-semibold">Mines · {mines} / {totalCells}</legend>
+            <div className="grid grid-cols-4 gap-2">
+              {MINE_COUNTS.map(count => (
+                <ActionButton
+                  key={count}
+                  disabled={count >= totalCells}
+                  aria-pressed={mines === count}
+                  onClick={() => selectMines(count)}
+                  variant={mines === count ? 'rose' : 'default'}
+                  className="px-2"
+                >
+                  {count}
+                </ActionButton>
+              ))}
+            </div>
+            <input
+              aria-label="Mine count"
+              type="range"
+              min={2}
+              max={totalCells - 1}
+              value={mines}
+              onChange={event => selectMines(Number(event.target.value))}
+              className="mt-3 h-6 w-full accent-rose-400"
+            />
+          </fieldset>
+
+          <details className="rounded-2xl border border-white/10 bg-black/20 p-3">
+            <summary className="cursor-pointer text-sm font-semibold">
+              Saved presets{board.name ? ` · ${board.name}` : ''}
+            </summary>
+            <fieldset disabled={slidersDisabled} className="mt-3 space-y-3">
+              <div className="flex gap-2">
+                <input
+                  aria-label="Preset name"
+                  placeholder="Preset name"
+                  value={presetName}
+                  onChange={event => setPresetName(event.target.value)}
+                  className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/30 px-3 text-white"
+                />
+                <ActionButton onClick={savePreset} aria-label="Save preset" className="px-3">
+                  <Save size={16} />
+                </ActionButton>
+              </div>
+              {presets.map(preset => (
+                <div key={preset.name} className="flex items-center justify-between gap-2 text-sm">
+                  <button type="button" onClick={() => applyPreset(preset)} className="min-w-0 text-left break-words hover:text-emerald-200">
+                    {preset.name} <span className="text-white/55">({preset.rows}×{preset.cols}, {preset.mines} mines)</span>
                   </button>
-                  <button
-                    className="ml-1 p-1 rounded-sm hover:bg-white/10 text-white/70"
-                    onClick={() => deletePreset(p.name)}
-                    aria-label={`Delete ${p.name}`}
-                  >
-                    <Trash2 size={14} />
+                  <button type="button" onClick={() => deletePreset(preset.name)} aria-label={`Delete ${preset.name}`} className="shrink-0 p-2 text-white/65 hover:text-rose-200">
+                    <Trash2 size={16} />
                   </button>
                 </div>
+              ))}
+            </fieldset>
+          </details>
+
+          <QuickBetBar value={String(draftBet)} onChange={setDraftBet} balance={user?.balance} disabled={slidersDisabled} lastBet={lastBet} min={1} label="Stake" />
+          {canStart && (
+            <ActionButton onClick={startGame} disabled={pending || unavailable} variant="cyan" className="w-full" title={round ? 'Start round (R)' : undefined}>
+              {active ? 'Restart' : round ? 'Play again' : 'Enter field'}
+            </ActionButton>
+          )}
+          {active && !canStart && (
+            confirmForfeit ? (
+              <div className="space-y-2">
+                <p className="text-sm text-rose-100">Restarting forfeits this round’s stake.</p>
+                <div className="flex flex-wrap gap-2">
+                  <ActionButton onClick={startGame} variant="rose" disabled={pending}>Forfeit and restart</ActionButton>
+                  <ActionButton onClick={() => setConfirmForfeit(false)} disabled={pending}>Cancel</ActionButton>
+                </div>
+              </div>
+            ) : <ActionButton onClick={() => setConfirmForfeit(true)} disabled={pending}>Restart round</ActionButton>
+          )}
+        </section>
+
+        <section className="min-w-0 rounded-3xl border border-white/10 bg-slate-950/75 p-3 sm:p-5" aria-label="Minefield board">
+          {restoring ? <p role="status">Checking for an active round…</p> : restoreError ? (
+            <div className="mb-4 flex items-center justify-between gap-3 text-rose-200">
+              <p role="alert">{restoreError}</p>
+              <ActionButton aria-label="Retry loading Minefield" title="Retry" onClick={() => setReload(value => value + 1)}>
+                <RotateCcw size={16} />
+              </ActionButton>
+            </div>
+          ) : active ? (
+            <section aria-label="Multiplier ladder" className="mb-4 grid grid-cols-2 items-stretch gap-2 sm:grid-cols-[auto_1fr_1fr]">
+              <h2 className="col-span-full text-sm font-bold text-white/85">Multiplier Ladder</h2>
+              <div className="col-span-2 flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2 sm:col-span-1 sm:flex-col sm:justify-center">
+                <span className="text-xs text-white/65">Safe tiles</span>
+                <strong className="tabular-nums">{safeCount}</strong>
+              </div>
+              <button
+                type="button"
+                onClick={cashOut}
+                disabled={pending || safeCount === 0}
+                aria-keyshortcuts="C"
+                className="rounded-xl border border-emerald-300/60 bg-emerald-400/20 px-2 py-2 text-emerald-50 shadow-[0_0_20px_#10b98140] enabled:hover:bg-emerald-400/35 disabled:opacity-60"
+              >
+                <span className="block text-xs font-black tracking-wide">CASH OUT <kbd className="ml-1 rounded border border-emerald-200/30 px-1 text-[10px]">C</kbd></span>
+                <span className="block text-sm font-bold tabular-nums">{currentMultiplier.toFixed(2)}x · {nextRaw.toLocaleString()} coins</span>
+              </button>
+              <div className="flex flex-col justify-center rounded-xl border border-cyan-300/20 bg-cyan-300/5 px-2 py-2 text-center">
+                <span className="text-xs text-cyan-100/70">Next tile</span>
+                <strong className="text-sm tabular-nums text-cyan-100">
+                  {nextMultiplier == null ? 'Field cleared' : `${nextMultiplier.toFixed(2)}x · ${nextPotentialReward.toLocaleString()} coins`}
+                </strong>
+              </div>
+            </section>
+          ) : (
+            <p role="status" className="mb-4 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm">
+              {round?.status === 'exploded' ? 'Mine hit. Round lost.'
+                : round?.status === 'cashedOut' ? `Cashed out ${round.reward.toLocaleString()} coins.`
+                  : 'Set a stake and enter the field.'}
+            </p>
+          )}
+
+          <div
+            className={`mx-auto grid max-w-xl gap-1.5 sm:gap-2 ${round?.status === 'exploded' ? 'animate-impact-shake' : ''}`}
+            style={{ gridTemplateColumns: `repeat(${boardCols}, minmax(0, 1fr))` }}
+          >
+            {Array.from({ length: boardRows * boardCols }, (_, id) => {
+              const revealed = round?.revealedCells.includes(id)
+              const shielded = round?.shieldedMines?.includes(id)
+              const safe = revealed && !shielded
+              const mine = !shielded && round?.mines?.includes(id)
+              const hit = round?.explodedCell === id
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => revealCell(id)}
+                  disabled={!active || pending || unavailable || revealed}
+                  aria-label={`Tile ${Math.floor(id / boardCols) + 1}, ${(id % boardCols) + 1}${shielded ? ', shielded mine' : mine ? ', mine' : safe ? ', safe' : ''}`}
+                  className={`flex aspect-square items-center justify-center rounded-md border motion-safe:transition-transform sm:rounded-xl ${
+                    mine ? `border-rose-400/50 bg-rose-950 ${hit ? 'ring-2 ring-rose-300' : ''} ${round.status === 'cashedOut' ? 'opacity-45' : ''}`
+                      : shielded ? 'border-cyan-300/60 bg-cyan-950 text-cyan-200 shadow-[0_0_12px_#22d3ee55]'
+                      : safe ? 'border-emerald-300/50 bg-emerald-900/60 ring-1 ring-emerald-400/65 shadow-[0_0_12px_#10b98145]'
+                        : 'border-slate-600/70 bg-linear-to-br from-slate-700 to-slate-900 shadow-[inset_0_-3px_0_#020617] enabled:hover:border-cyan-200/70 motion-safe:enabled:active:scale-95'
+                  }`}
+                >
+                  {shielded ? <Shield className="size-3/5 max-w-10" /> : mine ? <MineBombIcon className="size-3/5 max-w-10" /> : safe ? (
+                    <MineGemIcon className="size-3/5 max-w-10 motion-safe:animate-[minefield-gem-flip_220ms_ease-out_both]" />
+                  ) : null}
+                </button>
               )
             })}
           </div>
-        </div>
+          {active && (round.extraSafeClicks > 0 || round.mineReduction > 0) && (
+            <div className="mt-4 flex flex-wrap gap-3 text-xs text-emerald-200">
+              {round.extraSafeClicks > 0 && <span>Protected clicks · {round.extraSafeClicks}</span>}
+              {round.mineReduction > 0 && <span>Mine reduction · {round.mineReduction}</span>}
+            </div>
+          )}
+        </section>
       </div>
-      </section>
-
-      <div className="mb-4 flex flex-wrap gap-2 text-sm">
-        <span className="bg-yellow-600/20 text-yellow-300 px-3 py-1 rounded-full border border-yellow-600/30">Reward x{buffMultiplier.toFixed(1)}</span>
-        <span className="bg-green-600/20 text-green-300 px-3 py-1 rounded-full border border-green-600/30">Safe Clicks: {extraSafeClicks}</span>
-        {mineReduction > 0 && (
-          <span className="rounded-full border border-rose-300/25  px-3 py-1 text-rose-200">-{mineReduction} Mines</span>
-        )}
-      </div>
-      <section className="mb-5 rounded-[32px] border border-white/10 bg-white/[0.05] p-5 shadow-xl backdrop-blur-xl">
-      <div className="mb-4 grid gap-3 sm:grid-cols-[1fr_auto_auto] sm:items-end">
-        <label htmlFor="betInput" className="block">
-          <span className="mb-2 block text-xs uppercase tracking-[0.26em] ">Stake</span>
-        <input
-          id="betInput" type="number" min="1" value={draftBet}
-          onChange={e => setDraftBet(+e.target.value)}
-          className="input px-4 py-3 text-white outline-hidden"
-        />
-        </label>
-        <ActionButton onClick={() => setDraftBet(user?.balance ?? 0)}>Max</ActionButton>
-        <ActionButton
-          onClick={() => startGame(draftBet)}
-          variant="cyan"
-          className="px-6"
-          title="Start / Restart (R)"
-        >
-          Enter
-        </ActionButton>
-      </div>
-      <div className="mb-4 rounded-2xl border border-white/10 bg-black/20 px-4 py-3 text-sm ">
-        {!sessionId
-          ? 'Set a stake and enter the field.'
-          : gameOver
-            ? 'Mine hit. Round lost.'
-            : cashedOut
-              ? `Cashed out ${lastCashReward} coins.`
-              : `Safe cells: ${safeCount} | Next cashout: ${nextRaw}`
-        }
-      </div>
-      <div
-        className={`mx-auto mb-6 grid w-full max-w-2xl gap-2 transition-opacity ${gridDisabled ? 'pointer-events-none opacity-60' : ''}`}
-        style={{ gridTemplateColumns: `repeat(${cols}, 1fr)` }}
-      >
-        {Array.from({ length: totalCells }, (_, id) => {
-          const revealed = revealedCells.includes(id) || mineCells.includes(id)
-          const isMine    = mineCells.includes(id)
-          return (
-            <button
-              key={id}
-              onClick={() => handleClick(id)}
-              disabled={gridDisabled || revealed}
-              className={`
-                relative flex aspect-square items-center justify-center rounded-xl border text-sm font-black transition sm:text-base
-                ${
-                  !revealed
-                    ? 'border-white/10 bg-slate-950/80 hover:border-cyan-200/40 hover:bg-cyan-300/10'
-                    : isMine
-                      ? 'border-rose-700 bg-rose-500'
-                      : 'border-emerald-700 bg-emerald-500'
-                }
-              `}
-            >
-              {revealed && (isMine ? 'X' : '✓')}
-              {explodedCell === id && <span className="absolute text-2xl">X</span>}
-            </button>
-          )
-        })}
-      </div>
-      <div className="mb-4 flex flex-wrap gap-3">
-        {sessionId && !gameOver && !cashedOut && (
-          <ActionButton onClick={() => handleCashOut()} variant="emerald" className="px-6">Cash out</ActionButton>
-        )}
-        {sessionId && (
-          <ActionButton onClick={() => startGame(draftBet)} title="Play Again (R)" className="px-6">
-            {gameOver || cashedOut ? 'Play again' : 'Restart'}
-          </ActionButton>
-        )}
-      </div>
-      </section>
     </PageFrame>
   )
 }

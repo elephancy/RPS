@@ -10,6 +10,8 @@ const marketAssetSchema = new mongoose.Schema({
   },
   description: { type: String, default: '' },
   linkedTo: { type: String, default: '' },
+  memberSlug: { type: String, default: '', index: true },
+  tier: { type: String, default: '' },
   externalSymbol: { type: String, default: '' },
   externalProvider: { type: String, enum: ['', 'alphavantage'], default: '' },
   externalId: { type: String, default: '' },
@@ -36,7 +38,7 @@ const marketAssetSchema = new mongoose.Schema({
   lastDriftAt: { type: Date, default: Date.now }
 }, { timestamps: true });
 
-marketAssetSchema.index({ category: 1, active: 1, symbol: 1 });
+marketAssetSchema.index({ active: 1, category: 1, symbol: 1 });
 marketAssetSchema.index({ externalProvider: 1, externalSymbol: 1 });
 marketAssetSchema.index({ linkedTo: 1 });
 marketAssetSchema.index({ lastDriftAt: 1 });

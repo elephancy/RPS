@@ -23,19 +23,13 @@ const serviceRoutes = require('./routes/service');
 const tradeRoutes = require('./routes/trades');
 const marketRoutes = require('./routes/markets');
 const economyRoutes = require('./routes/economy');
+const groupReactionsRoutes = require('./routes/groupReactions');
+const appMetaRoutes = require('./routes/appMeta');
 
 const gamesRoutes = require('./routes/games');
 const minefieldRoutes = require('./routes/minefield');
-
-const crittersRoutes = require('./routes/critters');
-const sanctuaryRoutes = require('./routes/sanctuary');
-const cosmeticsRoutes = require('./routes/cosmetics');
-const gachaRoutes = require('./routes/gacha');
-const traitsRoutes = require('./routes/traits');
-const shopRoutes = require('./routes/shop');
-const breedRoutes = require('./routes/breeding');
-
 const requestsRoutes = require('./routes/requests');
+const { initMarketBackground } = require('./controllers/marketController');
 
 const app = express();
 const defaultOrigins = [
@@ -62,6 +56,7 @@ async function startServer() {
         credentials: true,
       })
     );
+    app.use('/api/group-reacts', groupReactionsRoutes);
     app.use(express.json());
 
     fs.mkdirSync(uploadsDir, { recursive: true });
@@ -90,28 +85,30 @@ async function startServer() {
     app.use('/api/markets', marketRoutes);
     app.use('/api/economy', economyRoutes);
     app.use('/api/requests', requestsRoutes);
+    app.use('/api/app', appMetaRoutes);
 
     app.use('/api/games', gamesRoutes);
     app.use('/api/games/minefield', minefieldRoutes);
 
-    app.use('/api/critters', crittersRoutes);
-    app.use('/api/sanctuary', sanctuaryRoutes);
-    app.use('/api/cosmetics', cosmeticsRoutes);
-    app.use('/api/gacha', gachaRoutes);
-    app.use('/api/traits', traitsRoutes);
-    app.use('/api/shop', shopRoutes);
-    app.use('/api/breeding', breedRoutes);
-
-    app.get('/api/health', (req, res) => {
-      res.json({ ok: true });
+    app.get('/api/health', async (_req, res) => {
+      try {
+        if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) {
+          return res.status(503).json({ ok: false, db: 'disconnected' });
+        }
+        await mongoose.connection.db.admin().ping();
+        return res.json({ ok: true, db: 'connected' });
+      } catch (err) {
+        return res.status(503).json({ ok: false, db: 'error', message: err.message });
+      }
     });
 
     app.get('/', (req, res) => {
       res.send('RPS API is live');
     });
 
-    require('./jobs/passiveResourceJob');
+    await initMarketBackground();
     require('./jobs/botSimulationJob');
+    require('./jobs/groupReactionPayoutJob');
 
     cron.schedule(
       '0 0 * * *',
@@ -125,12 +122,18 @@ async function startServer() {
         }
       },
       {
-        timezone: 'Europe/Berlin',
+        timezone: 'Africa/Cairo',
       }
     );
 
-    const PORT = process.env.PORT || 5000;
-    app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+    const port = process.env.PORT || 5000;
+    await new Promise((resolve, reject) => {
+      app.listen(port, process.env.HOST, (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    console.log(`Server running on port ${port}`);
   } catch (err) {
     console.error('Startup error:', err.message);
     process.exit(1);

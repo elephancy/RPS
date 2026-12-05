@@ -20,7 +20,15 @@ if (coverage) {
     '--test-reporter-destination=coverage/lcov.info',
   );
 }
-testArguments.push('tests/mailer.test.js');
+testArguments.push(
+  'tests/mailer.test.js',
+  'tests/groupReactions.test.js',
+  'tests/botSimulation.test.js',
+  'tests/gamesAndLeaderboard.test.js',
+  'tests/resetAndSettlement.test.js',
+  'tests/marketAndPacks.test.js',
+  'tests/arcadeAndPuzzles.test.js',
+);
 
 for (const args of [['tests/match3.test.js'], testArguments]) {
   const result = spawnSync(process.execPath, args, { cwd, stdio: 'inherit' });

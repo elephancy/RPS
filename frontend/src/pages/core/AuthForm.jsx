@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowRight, BadgeCheck, LockKeyhole, Mail, UserRound } from 'lucide-react';
+import { ArrowRight, LockKeyhole, Mail, UserRound } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { useAuth } from '../../context/AuthContext';
 import api from '../../api';
@@ -39,7 +39,7 @@ export default function AuthForm({ isLogin }) {
       const res = await api.post(url, payload);
       if (isLogin) {
         login(res.data);
-        navigate('/');
+        navigate(res.data.user?.onboardingCompleted === false ? '/onboarding' : '/dashboard', { replace: true });
       } else {
         navigate(`/verify-email?email=${encodeURIComponent(email)}`, {
           state: {
@@ -62,15 +62,15 @@ export default function AuthForm({ isLogin }) {
           animate={{ opacity: 1, y: 0 }}
           className="rounded-[36px] border border-white/10 bg-white/[0.055] p-7 shadow-2xl backdrop-blur-2xl sm:p-9"
         >
-          <div className="mb-8 inline-flex h-14 w-14 items-center justify-center rounded-3xl border border-cyan-200/20 bg-cyan-300/10 text-cyan-100">
-            <BadgeCheck className="h-7 w-7" />
+          <div className="mb-8 inline-flex h-14 w-14 items-center justify-center rounded-3xl border border-pink-400/25 bg-pink-500/10">
+            <img src="/assets/brand/logo.ico" alt="RPS" className="h-9 w-9 object-contain" />
           </div>
           <h1 className="max-w-3xl text-4xl font-black tracking-tight sm:text-6xl">
             {isLogin ? 'Welcome back to the floor.' : 'Create your RPS account.'}
           </h1>
           <p className="mt-4 max-w-2xl text-lg leading-8 ">
             {isLogin
-              ? 'Sign in to manage your bets, market positions, critters, inventory, and progression.'
+              ? 'Head back to the arcade, your portfolio, and the daily group markets.'
               : 'Start with a verified account, then build your economy through games, trades, and collections.'}
           </p>
           <div className="mt-8 grid gap-3 sm:grid-cols-3">
@@ -110,6 +110,7 @@ export default function AuthForm({ isLogin }) {
             <InputField
               type="text"
               label="Username"
+              autoComplete="username"
               value={isLogin ? identifier : username}
               onChange={(e) => isLogin ? setIdentifier(e.target.value) : setUsername(e.target.value)}
             />
@@ -117,6 +118,7 @@ export default function AuthForm({ isLogin }) {
               <InputField
                 type="email"
                 label="Email"
+                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
               />
@@ -124,6 +126,7 @@ export default function AuthForm({ isLogin }) {
             <InputField
               type="password"
               label="Password"
+              autoComplete={isLogin ? 'current-password' : 'new-password'}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
             />
@@ -158,7 +161,7 @@ export default function AuthForm({ isLogin }) {
   );
 }
 
-function InputField({ label, type, value, onChange }) {
+function InputField({ label, type, value, onChange, autoComplete }) {
   const Icon = fieldIcon[label] || UserRound;
   return (
     <label className="block">
@@ -167,6 +170,7 @@ function InputField({ label, type, value, onChange }) {
         <Icon className="h-4 w-4 " />
         <input
           type={type}
+          autoComplete={autoComplete}
           value={value}
           onChange={onChange}
           className="min-w-0 flex-1 bg-transparent text-white outline-hidden placeholder:text-white/30"

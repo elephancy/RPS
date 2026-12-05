@@ -4,6 +4,7 @@ const predictionSchema = new mongoose.Schema({
   user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
   choice: { type: String, required: true },
   amount: { type: Number, default: 0, min: 0 },
+  odds: { type: Number, min: 1 },
 });
 
 const betSchema = new mongoose.Schema({

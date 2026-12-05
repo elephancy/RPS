@@ -19,14 +19,19 @@ const minefieldSessionSchema = new Schema(
     extraSafeClicks: { type: Number, default: 0 },
     originalMines: { type: Number, required: true },
     revealedCells: { type: [Number], default: [] },
+    shieldedMines: { type: [Number], default: [] },
     safeCount: { type: Number, default: 0 },
     betAmount: { type: Number, default: 0 },
     ended: { type: Boolean, default: false },
+    endedAt: { type: Date, default: null },
     exploded: { type: Boolean, default: false },
     cashedOut: { type: Boolean, default: false },
   },
   { timestamps: true }
 );
+
+minefieldSessionSchema.index({ user: 1, ended: 1 });
+minefieldSessionSchema.index({ endedAt: 1 }, { expireAfterSeconds: 14 * 24 * 60 * 60 });
 
 minefieldSessionSchema.statics.createNew = function (
   { user, rows, cols, mines, betAmount, extraSafeClicks, originalMines },

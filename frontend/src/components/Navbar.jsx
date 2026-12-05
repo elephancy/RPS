@@ -1,88 +1,160 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import {
-  LayoutDashboard,
-  Gamepad2,
-  Dice5,
-  User,
-  Shield,
-  Menu,
-  X,
-  BookOpen,
-  TrendingUp,
-  LogOut,
-  Store,
-  BriefcaseBusiness,
-  Landmark
+  BookOpen, Coins, Dice5, Flame, Gamepad2, Landmark, LayoutDashboard, LifeBuoy,
+  LogOut, Menu, Play, Shield, Store, TrendingUp, Trophy, User, Volume2, VolumeX, X,
 } from 'lucide-react';
+import toast from 'react-hot-toast';
 import SkipLink from './SkipLink';
+import RollingBalance from './RollingBalance';
+import { API_BASE } from '../api';
 import { useAuth } from '../context/AuthContext';
+import soundEngine, { isSoundMuted, subscribeSoundMute, toggleSoundMuted } from '../utils/soundEngine';
+
+const playerLinks = [
+  { label: 'Dashboard', to: '/dashboard', icon: LayoutDashboard },
+  { label: 'Arcade', to: '/games', icon: Gamepad2 },
+  { label: 'Market', to: '/market', icon: TrendingUp },
+  { label: 'Bets', to: '/bets', icon: Dice5 },
+  { label: 'Economy', to: '/economy', icon: Landmark },
+  { label: 'Store', to: '/store', icon: Store },
+  { label: 'Leaderboard', to: '/leaderboard', icon: Trophy },
+  { label: 'Profile', to: '/profile', icon: User },
+];
+const staffLink = { label: 'Admin', to: '/admin', icon: Shield };
+const guestLinks = [
+  { label: 'Rules', to: '/rules', icon: BookOpen },
+  { label: 'Login', to: '/login', icon: User },
+];
+const mobilePaths = ['/dashboard', '/market', '/games', '/bets'];
+const bailoutRequests = new Set();
+
+export function HudBalance({ value = 0, suffix = '', compact }) {
+  const amount = Number(value) || 0;
+  if (amount >= 0 && Number.isInteger(amount)) {
+    return <RollingBalance value={amount} suffix={suffix} compact={compact} />;
+  }
+  return (
+    <span className="inline-flex items-baseline gap-1 tabular-nums">
+      <span className="font-extrabold tracking-tight">{amount.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
+      {suffix && <span className="text-[11px] font-semibold opacity-70">{suffix}</span>}
+    </span>
+  );
+}
+
+export function BailoutButton({ eligible, onClaim }) {
+  const { token, user, syncBalance } = useAuth();
+  const [claiming, setClaiming] = useState(false);
+
+  async function claim() {
+    if (!token || bailoutRequests.has(token)) return;
+    bailoutRequests.add(token);
+    setClaiming(true);
+    try {
+      const res = await fetch(API_BASE + '/api/user/bailout', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + token },
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.balance == null) throw new Error(data?.message || 'Bailout is unavailable.');
+      if (localStorage.getItem('token') !== token) return;
+      syncBalance(data.balance, { nextBailoutAt: data.nextBailoutAt });
+      onClaim?.(data);
+      toast.success('Bailout credited ' + (data.credited ?? 250) + ' coins');
+      try {
+        soundEngine.win();
+      } catch {
+        // Audio availability does not affect a successful claim.
+      }
+    } catch (error) {
+      toast.error(error.message || 'Bailout is unavailable.');
+    } finally {
+      bailoutRequests.delete(token);
+      setClaiming(false);
+    }
+  }
+
+  if (!eligible || !token || Date.parse(user?.nextBailoutAt) > Date.now()) return null;
+  return (
+    <button
+      type="button"
+      onClick={claim}
+      disabled={claiming}
+      aria-label={claiming ? 'Claiming Bailout' : 'Claim Bailout, 250 coins'}
+      title="Bailout · 250 coins"
+      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-300/35 bg-emerald-400/15 p-2 text-xs font-bold text-emerald-100 transition-colors hover:bg-emerald-400/25 disabled:opacity-60"
+    >
+      <LifeBuoy size={16} className={claiming ? 'motion-safe:animate-spin' : ''} aria-hidden="true" />
+      <span className="hidden sm:inline">+250</span>
+    </button>
+  );
+}
+
+function SpinnerDot() {
+  return (
+    <span className="relative flex h-1.5 w-1.5 shrink-0" role="img" aria-label="Spinners ready">
+      <span className="absolute inset-0 rounded-full bg-emerald-300 opacity-75 motion-safe:animate-ping" />
+      <span className="relative h-full w-full rounded-full bg-emerald-300" />
+    </span>
+  );
+}
 
 export default function Navbar() {
-  const { user, logout } = useAuth();
-  const isLoggedIn = !!user;
+  const { token, user, logout } = useAuth();
+  const isLoggedIn = Boolean(token && user);
   const isStaff = ['admin', 'global-admin', 'game-master'].includes(user?.role);
+  const items = isLoggedIn ? (isStaff ? [...playerLinks, staffLink] : playerLinks) : guestLinks;
+  const dockItems = isLoggedIn ? mobilePaths.map(path => playerLinks.find(item => item.to === path)) : guestLinks;
+  const muted = useSyncExternalStore(subscribeSoundMute, isSoundMuted);
+  const [badges, setBadges] = useState(null);
   const [open, setOpen] = useState(false);
   const drawerRef = useRef(null);
-  const firstLinkRef = useRef(null);
-  const toggleRef = useRef(null);
+  const triggerRef = useRef(null);
   const location = useLocation();
+  const route = location.pathname + location.search;
+  const lowBalance = isLoggedIn && user.balance < 50;
+  const streak = user?.winStreak ?? 0;
 
-  const items = useMemo(() => {
-    if (isLoggedIn) {
-      return [
-        { id: 'dashboard', label: 'Dashboard', to: '/dashboard', icon: LayoutDashboard },
-        { id: 'games', label: 'Games', to: '/games', icon: Gamepad2 },
-        { id: 'store', label: 'Store', to: '/store', icon: Store },
-        { id: 'market', label: 'Market', to: '/market', icon: TrendingUp },
-        { id: 'economy', label: 'Economy', to: '/economy', icon: Landmark },
-        { id: 'bets', label: 'Bets', to: '/bets', icon: Dice5 },
-        { id: 'services', label: 'Services', to: '/services', icon: BriefcaseBusiness },
-        { id: 'profile', label: 'Profile', to: '/profile', icon: User },
-        ...(isStaff ? [{ id: 'admin', label: 'Admin', to: '/admin', icon: Shield }] : []),
-      ];
-    }
-
-    return [
-      { id: 'rules', label: 'Rules', to: '/rules', icon: BookOpen },
-      { id: 'login', label: 'Login', to: '/login', icon: User },
-    ];
-  }, [isLoggedIn, isStaff]);
-
-  const desktopCenterItems = items.filter(item => item.id !== 'login');
-  const desktopRightItem = items.find(item => item.id === 'login');
-
-  const dockItems = isLoggedIn
-    ? items.slice(0, 4)
-    : items;
-
-  const mobileGroups = isLoggedIn
-    ? [
-        { title: 'Play', items: items.filter(item => ['games', 'bets'].includes(item.id)) },
-        { title: 'Economy', items: items.filter(item => ['store', 'market', 'economy', 'services'].includes(item.id)) },
-        { title: 'Account', items: items.filter(item => ['dashboard', 'profile', 'admin'].includes(item.id)) },
-      ].filter(group => group.items.length)
-    : [{ title: 'Navigation', items }];
-
-  useEffect(() => setOpen(false), [location.pathname]);
+  useEffect(() => setOpen(false), [route]);
 
   useEffect(() => {
-    function onKey(e) {
-      if (e.key === 'Escape') {
+    setBadges(null);
+    if (!token || !isLoggedIn) return;
+
+    const controller = new AbortController();
+    fetch(API_BASE + '/api/user/feed', {
+      headers: { Authorization: 'Bearer ' + token },
+      signal: controller.signal,
+    })
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (!controller.signal.aborted) setBadges(data?.badges ?? null);
+      })
+      .catch(() => {});
+
+    return () => controller.abort();
+  }, [token, isLoggedIn, route, lowBalance]);
+
+  useEffect(() => {
+    if (!open) return;
+    const drawer = drawerRef.current;
+    drawer.querySelector('a')?.focus();
+
+    function onKey(event) {
+      if (event.key === 'Escape') {
         setOpen(false);
-        toggleRef.current?.focus();
-      }
-      if (!open || !drawerRef.current || e.key !== 'Tab') return;
-      const list = Array.from(drawerRef.current.querySelectorAll('a,button'));
-      if (!list.length) return;
-      const first = list[0];
-      const last = list[list.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
+        triggerRef.current?.focus();
+      } else if (event.key === 'Tab') {
+        const links = Array.from(drawer.querySelectorAll('a, button'));
+        const first = links[0];
+        const last = links.at(-1);
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     }
 
@@ -90,173 +162,152 @@ export default function Navbar() {
     return () => document.removeEventListener('keydown', onKey);
   }, [open]);
 
-  useEffect(() => {
-    if (open) firstLinkRef.current?.focus();
-  }, [open]);
+  function openMenu(event) {
+    triggerRef.current = event.currentTarget;
+    setOpen(true);
+  }
+
+  function closeMenu() {
+    setOpen(false);
+    triggerRef.current?.focus();
+  }
+
+  const showSpinnerDot = item => item.to === '/games' && badges?.readySpinners > 0;
+  const muteLabel = muted ? 'Enable sound' : 'Mute sound';
 
   return (
     <>
-      <nav className="fixed inset-x-0 top-0 z-50 px-2 sm:px-4 pt-[env(safe-area-inset-top)]">
+      <nav aria-label="Main navigation" className="fixed inset-x-0 top-0 z-50 px-2 pt-[env(safe-area-inset-top)] sm:px-4">
         <SkipLink />
-        <div className="mx-auto flex max-w-7xl items-center gap-3 rounded-[28px] glass-shell px-3 py-2.5">
-          <Link
-            to="/"
-            className="group flex items-center gap-2 rounded-2xl px-2 py-1.5 transition hover:bg-white/10 hover:shadow-[0_0_22px_rgba(255,255,255,0.18)]"
-            aria-label="Home"
-          >
-            <img src="/assets/brand/logo.ico" alt="RPS logo" className="h-8 w-8 rounded-2xl object-cover shadow-lg shadow-black/20 ring-1 ring-white/10 transition group-hover:ring-white/50 group-hover:brightness-110" />
-            <div className="leading-tight">
-              <div className="text-sm font-extrabold tracking-[0.18em] uppercase text-white/95">RPS</div>
-            </div>
+        <div className="glass-shell mx-auto flex max-w-7xl items-center gap-1.5 rounded-2xl px-1.5 py-2 sm:px-3">
+          <Link to="/" className="group flex shrink-0 items-center gap-2 rounded-2xl p-1.5 transition-colors hover:bg-white/10" aria-label="Home">
+            <img src="/assets/brand/logo.ico" alt="" className="h-8 w-8 rounded-xl object-cover ring-1 ring-white/10" />
+            <span className="hidden text-sm font-extrabold tracking-[0.18em] text-white/95 sm:max-lg:inline xl:inline">RPS</span>
           </Link>
 
-          <div className="hidden md:flex flex-1 justify-center">
-            <div className="flex items-center gap-1 rounded-full border border-white/10 bg-black/10 px-1.5 py-1 backdrop-blur-xl">
-              {desktopCenterItems.map(item => (
-                <NavPill key={item.id} item={item} />
-              ))}
-            </div>
-          </div>
-
-          <div className="ml-auto hidden md:flex">
-            {desktopRightItem ? (
-              <NavPill item={desktopRightItem} />
-            ) : isLoggedIn ? (
-              <button
-                type="button"
-                onClick={logout}
-                className="flex items-center gap-1.5 rounded-full border border-red-400/20 bg-red-500/10 px-3.5 py-2 text-sm font-medium text-red-100 transition hover:bg-red-500/20"
+          <div className="hidden flex-1 items-center justify-center gap-1 lg:flex">
+            {items.map(item => (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                aria-label={item.to === '/games' ? 'Play arcade' : item.label}
+                title={item.label}
+                className={({ isActive }) =>
+                  'relative inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-2 text-xs font-bold transition-colors ' +
+                  (item.to === '/games'
+                    ? 'border-amber-200/50 bg-amber-300 text-amber-950 hover:bg-amber-200'
+                    : isActive ? 'border-white/20 bg-white/15 text-white' : 'border-transparent text-white/75 hover:bg-white/10 hover:text-white')
+                }
               >
-                <LogOut size={15} />
-                <span>Log out</span>
-              </button>
-            ) : null}
+                <item.icon size={16} aria-hidden="true" />
+                {item.to === '/games' && 'Play'}
+                {!isLoggedIn && <span>{item.label}</span>}
+                {showSpinnerDot(item) && <span className="absolute -right-0.5 -top-0.5"><SpinnerDot /></span>}
+              </NavLink>
+            ))}
           </div>
 
-          <button
-            ref={toggleRef}
-            className="ml-auto inline-flex items-center gap-2 rounded-full border border-white/10  px-3 py-2 text-sm text-white/90 transition  md:hidden"
-            onClick={() => setOpen(v => !v)}
-            aria-label="Toggle menu"
-            aria-expanded={open}
-            aria-controls="mobile-drawer"
-          >
-            {open ? <X size={18} /> : <Menu size={18} />}
-            <span className="sr-only">Menu</span>
+          <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
+            {isLoggedIn && (
+              <>
+                <BailoutButton
+                  eligible={Boolean(badges?.canBailout && lowBalance)}
+                  onClaim={() => setBadges(previous => ({ ...previous, canBailout: false }))}
+                />
+                <Link
+                  to="/dashboard"
+                  aria-label={(user?.balance || 0).toLocaleString() + ' coins, open dashboard'}
+                  className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-amber-300/35 bg-amber-400/10 px-1.5 text-xs text-amber-100 transition-colors hover:bg-amber-400/20 sm:px-2.5"
+                >
+                  <Coins size={14} aria-hidden="true" />
+                  <HudBalance value={user?.balance} compact />
+                </Link>
+                {streak > 0 && (
+                  <span role="img" aria-label={streak + ' game win streak'} title={streak + ' game win streak'} className="inline-flex min-h-9 items-center gap-0.5 rounded-lg border border-orange-300/30 bg-orange-500/15 px-1.5 text-xs font-black tabular-nums text-orange-200">
+                    <Flame size={15} fill="currentColor" aria-hidden="true" />{streak.toLocaleString()}
+                  </span>
+                )}
+              </>
+            )}
+            <button type="button" onClick={toggleSoundMuted} aria-label={muteLabel} title={muteLabel} className="rounded-lg border border-white/10 p-2 text-white/80 transition-colors hover:bg-white/10 hover:text-white">
+              {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+            </button>
+            {isLoggedIn && (
+              <button type="button" onClick={logout} aria-label="Log out" title="Log out" className="hidden rounded-full border border-red-400/20 bg-red-500/10 p-2 text-red-100 transition-colors hover:bg-red-500/20 lg:inline-flex">
+                <LogOut size={15} />
+              </button>
+            )}
+            <button type="button" onClick={openMenu} aria-label="Open menu" aria-expanded={open} aria-controls={open ? 'mobile-drawer' : undefined} className="rounded-full border border-white/10 p-2 text-white/90 lg:hidden">
+              <Menu size={17} />
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <nav aria-label="Mobile shortcuts" className="fixed inset-x-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom))] z-50 lg:hidden">
+        <div className="glass-shell grid gap-1 rounded-2xl p-1.5" style={{ gridTemplateColumns: 'repeat(' + (dockItems.length + 1) + ', minmax(0, 1fr))' }}>
+          {dockItems.map(item => (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              className={({ isActive }) =>
+                'flex flex-col items-center justify-center gap-1 rounded-xl py-2 text-[10px] font-bold transition-colors ' +
+                (item.to === '/games'
+                  ? '-mt-3 border border-amber-100/55 bg-amber-300 text-amber-950 shadow-[0_3px_0_#9a6b17] hover:bg-amber-200'
+                  : isActive ? 'bg-white/10 text-white' : 'text-white/70 hover:text-white')
+              }
+            >
+              <span className="relative">
+                {item.to === '/games' ? <Play size={20} fill="currentColor" aria-hidden="true" /> : <item.icon size={17} aria-hidden="true" />}
+                {showSpinnerDot(item) && <span className="absolute -right-2 top-0"><SpinnerDot /></span>}
+              </span>
+              {item.to === '/games' ? 'Play' : item.label}
+            </NavLink>
+          ))}
+          <button type="button" onClick={openMenu} aria-expanded={open} aria-controls={open ? 'mobile-drawer' : undefined} className="flex flex-col items-center justify-center gap-1 rounded-2xl py-2 text-[10px] font-semibold text-white/65 transition-colors hover:text-white">
+            <Menu size={17} />
+            More
           </button>
         </div>
       </nav>
 
-      <div className="md:hidden fixed inset-x-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom))] z-50">
-        <div className="glass-shell rounded-[28px] px-2 py-2">
-          <div
-            className="grid gap-1"
-            style={{ gridTemplateColumns: `repeat(${dockItems.length + 1}, minmax(0, 1fr))` }}
-          >
-            {dockItems.map(item => (
-              <NavLink
-                key={item.id}
-                to={item.to}
-                className={({ isActive }) =>
-                  [
-                    'flex flex-col items-center justify-center rounded-2xl px-2 py-2 text-[11px] font-semibold transition',
-                    isActive ? ' text-white' : 'text-white/60  hover:text-white',
-                  ].join(' ')
-                }
-              >
-                <item.icon size={18} />
-                <span className="mt-1">{item.label}</span>
-              </NavLink>
-            ))}
-            <button
-              type="button"
-              onClick={() => setOpen(v => !v)}
-              className="flex flex-col items-center justify-center rounded-2xl px-2 py-2 text-[11px] font-semibold text-white/60 transition  hover:text-white"
-            >
-              <Menu size={18} />
-              <span className="mt-1">More</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
       {open && (
-        <div className="fixed inset-0 z-50 bg-black/35 px-3 pt-[calc(4.8rem+env(safe-area-inset-top))] backdrop-blur-xs md:hidden">
-          <div
-            id="mobile-drawer"
-            ref={drawerRef}
-            className="glass-shell max-h-[calc(100dvh-7rem)] overflow-y-auto rounded-[28px] p-3 [-webkit-overflow-scrolling:touch]"
-            role="dialog"
-            aria-modal="true"
-          >
-            <div className="mb-3 flex items-center justify-between">
-              <div>
-                <div className="text-sm font-semibold text-white">Navigation</div>
-                <div className="text-xs text-white/45">Shortcuts and account links</div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setOpen(false)}
-                className="rounded-full border border-white/10  p-2 text-white/70 transition "
-              >
+        <div className="fixed inset-0 z-[60] overflow-y-auto overscroll-contain bg-black/65 px-3 pt-[calc(4.5rem+env(safe-area-inset-top))] pb-[calc(1rem+env(safe-area-inset-bottom))] lg:hidden" onClick={event => {
+          if (event.target === event.currentTarget) closeMenu();
+        }}>
+          <div id="mobile-drawer" ref={drawerRef} className="glass-shell rounded-[28px] p-3" role="dialog" aria-modal="true" aria-labelledby="mobile-menu-title">
+            <div className="mb-2 flex items-center justify-between px-2">
+              <h2 id="mobile-menu-title" className="text-sm font-bold text-white">Navigation</h2>
+              <button type="button" onClick={closeMenu} aria-label="Close menu" className="rounded-full border border-white/10 p-2 text-white/80">
                 <X size={16} />
               </button>
             </div>
-            <div className="grid gap-4">
-              {mobileGroups.map((group, groupIndex) => (
-                <div key={group.title}>
-                  <div className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-[0.28em] text-white/35">{group.title}</div>
-                  <div className="grid gap-2">
-              {group.items.map((item, idx) => (
+            <div className="grid grid-cols-2 gap-1">
+              {items.map(item => (
                 <NavLink
-                  key={item.id}
+                  key={item.to}
                   to={item.to}
-                  ref={groupIndex === 0 && idx === 0 ? firstLinkRef : undefined}
+                  onClick={() => setOpen(false)}
                   className={({ isActive }) =>
-                    [
-                      'flex items-center gap-3 rounded-2xl px-3 py-3 text-sm font-medium transition',
-                      isActive ? ' text-white' : 'text-white/70  hover:text-white',
-                    ].join(' ')
+                    'flex items-center gap-2 whitespace-nowrap rounded-xl px-2.5 py-3 text-sm font-medium transition-colors ' +
+                    (isActive ? 'bg-white/10 text-white' : 'text-white/75 hover:bg-white/5')
                   }
                 >
-                  <item.icon size={18} />
-                  <span>{item.label}</span>
+                  <item.icon size={16} aria-hidden="true" />
+                  {item.label}
+                  {showSpinnerDot(item) && <SpinnerDot />}
                 </NavLink>
               ))}
-                  </div>
-                </div>
-              ))}
-              {isLoggedIn && (
-                <button
-                  type="button"
-                  onClick={logout}
-                  className="flex items-center gap-3 rounded-2xl border border-red-400/20 bg-red-500/10 px-3 py-3 text-sm font-medium text-red-100 transition hover:bg-red-500/20"
-                >
-                  <LogOut size={18} />
-                  <span>Log out</span>
-                </button>
-              )}
             </div>
+            {isLoggedIn && (
+              <button type="button" onClick={() => { logout(); setOpen(false); }} className="mt-2 flex items-center gap-2 rounded-xl border border-red-400/20 bg-red-500/10 px-3 py-2 text-sm text-red-100">
+                <LogOut size={15} />
+                Log out
+              </button>
+            )}
           </div>
         </div>
       )}
     </>
-  );
-}
-
-function NavPill({ item }) {
-  return (
-    <NavLink
-      to={item.to}
-      className={({ isActive }) =>
-        [
-          'flex items-center gap-1.5 rounded-full px-3.5 py-2 text-sm font-medium transition',
-          isActive ? 'bg-white/15 text-white shadow-lg shadow-black/10' : 'text-white/70  hover:text-white',
-        ].join(' ')
-      }
-    >
-      <item.icon size={15} />
-      <span>{item.label}</span>
-    </NavLink>
   );
 }

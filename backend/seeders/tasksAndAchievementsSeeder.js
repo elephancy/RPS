@@ -69,16 +69,6 @@ const tasks = [
     expiresAt:  new Date(now + ONE_DAY)
   },
   {
-    title:      'Click Frenzy 20 Times',
-    description:'Earn coins by clicking 20 times in Frenzy.',
-    emoji:      '🐭',
-    reward:     75,
-    type:       'daily',
-    goalType:   'clickFrenzyClicks',
-    goalAmount: 20,
-    expiresAt:  new Date(now + ONE_DAY)
-  },
-  {
     title:      'Make 2 Market Trades',
     description:'Buy or sell two market positions.',
     emoji:      '📈',
@@ -293,8 +283,6 @@ const achievements = [
   { title:'Arcade Regular',     description:'Play 25 casino rounds.', icon:'♦️', criteria:'casinoPlays', threshold:25, reward:1000 },
   { title:'Casino Closer',      description:'Win 15 casino rounds.', icon:'♠️', criteria:'casinoWins', threshold:15, reward:2200 },
   { title:'Slot Runner',        description:'Win 10 slot rounds.', icon:'🎰', criteria:'slotsWins', threshold:10, reward:1800 },
-  { title:'Frenzy Starter',     description:'Catch 100 frenzy targets.', icon:'⚡', criteria:'clickFrenzyClicks', threshold:100, reward:900 },
-  { title:'Frenzy Veteran',     description:'Catch 500 frenzy targets.', icon:'⚡', criteria:'clickFrenzyClicks', threshold:500, reward:3500 },
   { title:'Minefield Specialist', description:'Play 50 Minefield rounds.', icon:'◼️', criteria:'minefieldPlays', threshold:50, reward:1800 },
   { title:'Inventory Builder',  description:'Own 10 store items.', icon:'📦', criteria:'itemsOwned', threshold:10, reward:1600 },
 
@@ -307,7 +295,6 @@ const achievements = [
   { title:'Slot Volume',        description:'Play 100 slot rounds.', icon:'🎰', criteria:'slotsPlays', threshold:100, reward:2800 },
   { title:'Slot Closer',        description:'Win 30 slot rounds.', icon:'🎰', criteria:'slotsWins', threshold:30, reward:6000 },
 
-  { title:'Frenzy Operator',    description:'Catch 1 500 frenzy targets.', icon:'⚡', criteria:'clickFrenzyClicks', threshold:1500, reward:9000 },
   { title:'Minefield Veteran',  description:'Win 25 Minefield rounds.', icon:'◼️', criteria:'minefieldWins', threshold:25, reward:6000 },
   { title:'Puzzle Runner',      description:'Solve 75 puzzles.', icon:'🧩', criteria:'puzzleSolves', threshold:75, reward:5500 },
   { title:'Puzzle Architect',   description:'Solve 150 puzzles.', icon:'🧠', criteria:'puzzleSolves', threshold:150, reward:12000 },
@@ -334,6 +321,8 @@ const achievements = [
 
 async function seed() {
   await mongoose.connect(process.env.MONGO_URI);
+  await Task.deleteMany({ goalType: 'clickFrenzyClicks' });
+  await Achievement.deleteMany({ criteria: 'clickFrenzyClicks' });
 
   console.log('📝 Seeding Tasks…');
   for (let t of tasks) {

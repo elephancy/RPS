@@ -10,7 +10,6 @@ const achievementSchema = new mongoose.Schema({
       'betsPlaced','betsWon','storePurchases','logins','tasksCompleted',
       'minefieldPlays','minefieldWins',
       'puzzleSolves',
-      'clickFrenzyClicks',
       'casinoPlays','casinoWins',
       'rpsPlays','rpsWins',
       'slotsPlays','slotsWins',

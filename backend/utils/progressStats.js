@@ -20,7 +20,6 @@ function progressStats(user) {
     minefieldPlays: user.minefieldPlays || 0,
     minefieldWins: user.minefieldWins || 0,
     puzzleSolves: user.puzzleSolves || 0,
-    clickFrenzyClicks: user.clickFrenzyClicks || 0,
     casinoPlays: user.casinoPlays || 0,
     casinoWins: user.casinoWins || 0,
     rpsPlays: user.rpsPlays || 0,

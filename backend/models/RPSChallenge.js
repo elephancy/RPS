@@ -7,7 +7,7 @@ const rpsChallengeSchema = new mongoose.Schema({
   choice:    { type: String, enum: ['rock','paper','scissors'], required: true },
   createdAt: { type: Date, default: Date.now }
 });
-rpsChallengeSchema.index({ createdAt: 1 }, { expireAfterSeconds: 300 });
+rpsChallengeSchema.index({ createdAt: 1 }, { expireAfterSeconds: 86400 });
 rpsChallengeSchema.index({ to: 1, createdAt: -1 });
 rpsChallengeSchema.index({ from: 1, createdAt: -1 });
 

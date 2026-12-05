@@ -1,6 +1,13 @@
 const GameProgress = require('../models/GameProgress');
 const User = require('../models/User');
-const DailyPuzzle = require('../models/DailyPuzzle');
+const CrashSession = require('../models/CrashSession');
+const TowerSession = require('../models/TowerSession');
+const VisualPuzzleSession = require('../models/VisualPuzzleSession');
+const { puzzles } = require('../utils/visualPuzzles');
+const { positiveMoney } = require('../utils/inputValidation');
+const crypto = require('node:crypto');
+const recordActivity = require('../utils/recordActivity');
+const { getCairoDateKey, getPreviousCairoDateKey } = require('../utils/cairoTime');
 const RPSChallenge = require('../models/RPSChallenge');
 const RPS_BOTS = require('../config/rpsBots');
 const { recordRpsMarketOutcome } = require('./marketController');
@@ -11,14 +18,6 @@ const {
   generateNQueens,
 } = require('../utils/puzzleGenerator');
 
-const MAX_FRENZY_PER_HOUR = 100;
-const ICON_REWARDS = {
-  '🐭': 5,
-  '🦉': 10,
-  '🐧': 7,
-  '🦋': 12,
-  '🐞': 15,
-};
 const rewardMultiplier = require('../utils/rewardMultiplier');
 const { getUserBuffs, consumeOneShot } = require('../utils/applyEffects');
 const mongoose = require('mongoose');
@@ -31,23 +30,62 @@ const RPS_BEATS = {
 
 const HOUSE_TAX_RATE = 0.02;
 const MAX_GAME_BET = 100000;
+const CRASH_CURVE_RATE = 0.065;
+const CRASH_GRACE = 1.04;
 const MATCH3_SIZE = 5;
 const MATCH3_TILE_COUNT = 7;
 const MATCH3_TARGET = 20;
 const MATCH3_MAX_MOVES = 80;
-const DAILY_ARCADE_REWARDS = {
-  'mini-queens': 340,
-  'knight-gap': 300,
-  'nonogram-row': 280,
-  'cipher-vault': 260,
-  'mine-clue': 300,
-  'circuit-endpoint': 320,
+const DAY_MS = 24 * 60 * 60 * 1000;
+const SPINNERS = {
+  spinner: {
+    cooldownMs: DAY_MS / 24,
+    rewardOptions: [0, 10, 20, 30, 50, 75, 100, 150, 200],
+    weights: [10, 20, 25, 20, 10, 8, 5, 1, 1],
+  },
+  spinner12: {
+    cooldownMs: DAY_MS / 2,
+    rewardOptions: [0, 50, 100, 150, 250, 400, 600, 900, 1200],
+    weights: [15, 25, 30, 15, 10, 4, 1, 0.5, 0.5],
+  },
+  spinnerDaily: {
+    cooldownMs: DAY_MS,
+    rewardOptions: [0, 200, 400, 600, 1000, 1500, 2000, 3000, 4000],
+    weights: [10, 20, 25, 20, 10, 8, 5, 1, 1],
+  },
+  spinnerWeekly: {
+    cooldownMs: 7 * DAY_MS,
+    rewardOptions: [0, 500, 1000, 1500, 2500, 4000, 6000, 8000, 10000],
+    weights: [10, 20, 25, 20, 10, 8, 5, 1, 1],
+  },
 };
 
+// Each row lists edge to center. Binomial bucket probabilities give ~99% before tax.
+const PLINKO_MULTIPLIERS = {
+  8: {
+    low: [5.6, 2.2, 1.37, 0.85, 0.5],
+    medium: [11, 2.9, 1.51, 0.65, 0.4],
+    high: [25, 3.96, 1.25, 0.5, 0.2],
+  },
+  12: {
+    low: [9, 3, 1.7, 1.25, 1.06, 0.99, 0.62],
+    medium: [18, 5, 2.7, 1.62, 1.13, 0.82, 0.45],
+    high: [45, 10, 4, 2.33, 1.19, 0.51, 0.2],
+  },
+  16: {
+    low: [15, 4, 2.4, 1.65, 1.26, 1.19, 1.11, 0.93, 0.65],
+    medium: [35, 12, 5, 2.55, 1.85, 1.4, 1.15, 0.78, 0.4],
+    high: [110, 50, 15, 6.5, 3, 1.6, 0.9, 0.45, 0.2],
+  },
+};
+const TOWER_COLS = { easy: 4, medium: 3, hard: 2 };
+const TOWER_ROWS = 8;
+const PUZZLE_REWARD = { standard: 250, hard: 400 };
+
 function parseBet(value) {
-  const bet = Number(value);
-  if (!Number.isFinite(bet) || bet <= 0 || bet > MAX_GAME_BET) return null;
-  return Math.floor(bet);
+  if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null;
+  if (!Number.isInteger(Number(value))) return null;
+  return positiveMoney(value, { min: 1, max: MAX_GAME_BET });
 }
 
 function taxedPayout(gross) {
@@ -55,22 +93,33 @@ function taxedPayout(gross) {
   return { payout: gross - tax, tax };
 }
 
-function todayKey() {
-  return new Date().toISOString().slice(0, 10);
+function countReadySpinners(cooldowns, now = Date.now()) {
+  return Object.keys(SPINNERS).filter((field) => !cooldowns?.[field] || cooldowns[field] <= now).length;
 }
 
-function previousDateKey(dateKey) {
-  const date = new Date(`${dateKey}T00:00:00.000Z`);
-  date.setUTCDate(date.getUTCDate() - 1);
-  return date.toISOString().slice(0, 10);
+function recordBigWin(user, title, payout, multiplier, threshold = 3) {
+  if (payout >= 1500 || multiplier >= threshold) {
+    return recordActivity({
+      type: 'big_win',
+      actor: user.username,
+      isBot: user.isBot,
+      title,
+      amount: payout,
+      multiplier,
+    });
+  }
 }
 
-function nextPuzzleStreak(streak = {}, dateKey = todayKey()) {
+function gameError(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
+function nextPuzzleStreak(streak = {}, dateKey = getCairoDateKey()) {
   const last = streak.lastSolvedDate || null;
   const current =
     last === dateKey
       ? Number(streak.current || 0)
-      : last === previousDateKey(dateKey)
+      : last === getPreviousCairoDateKey(dateKey)
         ? Number(streak.current || 0) + 1
         : 1;
   const best = Math.max(Number(streak.best || 0), current);
@@ -91,198 +140,6 @@ function hashSeed(input) {
     hash = Math.imul(hash, 16777619);
   }
   return hash >>> 0;
-}
-
-function seededNumber(seed, index, min, max) {
-  const next = hashSeed(`${seed}:${index}`);
-  return min + (next % (max - min + 1));
-}
-
-function buildDailyArcade(seed) {
-  const queenSolutions = [
-    [0, 2, 4, 1, 3],
-    [0, 3, 1, 4, 2],
-    [1, 3, 0, 2, 4],
-    [1, 4, 2, 0, 3],
-    [2, 0, 3, 1, 4],
-    [2, 4, 1, 3, 0],
-    [3, 0, 2, 4, 1],
-    [3, 1, 4, 2, 0],
-    [4, 1, 3, 0, 2],
-    [4, 2, 0, 3, 1],
-  ];
-  const queenColumns = queenSolutions[seededNumber(seed, 1, 0, queenSolutions.length - 1)];
-  const lockedRows = [seededNumber(seed, 2, 0, 1), seededNumber(seed, 3, 3, 4)];
-  const missingRows = [0, 1, 2, 3, 4].filter((row) => !lockedRows.includes(row));
-  const queenAnswer = missingRows.map((row) => `${row},${queenColumns[row]}`).join(';');
-
-  const knightMoves = [
-    [1, 2],
-    [2, 1],
-    [-1, 2],
-    [-2, 1],
-    [1, -2],
-    [2, -1],
-    [-1, -2],
-    [-2, -1],
-  ];
-  const knightPath = [];
-  let knight = { r: seededNumber(seed, 10, 0, 4), c: seededNumber(seed, 11, 0, 4) };
-  knightPath.push(knight);
-  for (let step = 0; step < 5; step += 1) {
-    const legal = knightMoves
-      .map(([dr, dc]) => ({ r: knight.r + dr, c: knight.c + dc }))
-      .filter((cell) => cell.r >= 0 && cell.r < 5 && cell.c >= 0 && cell.c < 5)
-      .filter((cell) => !knightPath.some((prev) => prev.r === cell.r && prev.c === cell.c));
-    if (!legal.length) break;
-    knight = legal[seededNumber(seed, 12 + step, 0, legal.length - 1)];
-    knightPath.push(knight);
-  }
-  while (knightPath.length < 6) {
-    knightPath.push({ r: knightPath.length % 5, c: (knightPath.length * 2) % 5 });
-  }
-  const hiddenKnightIndex = 3;
-  const knightAnswer = `${knightPath[hiddenKnightIndex].r},${knightPath[hiddenKnightIndex].c}`;
-
-  const nonogramBits = Array.from({ length: 9 }, (_, index) =>
-    seededNumber(seed, 30 + index, 0, 1)
-  );
-  if (!nonogramBits.some(Boolean)) nonogramBits[seededNumber(seed, 40, 0, 8)] = 1;
-  const clues = [];
-  let run = 0;
-  for (const bit of nonogramBits) {
-    if (bit) run += 1;
-    else if (run) {
-      clues.push(run);
-      run = 0;
-    }
-  }
-  if (run) clues.push(run);
-
-  const words = ['crown', 'orbit', 'rival', 'vault', 'prism', 'quest', 'flare', 'glyph'];
-  const cipherWord = words[seededNumber(seed, 50, 0, words.length - 1)];
-  const shift = seededNumber(seed, 51, 2, 9);
-  const cipherText = cipherWord
-    .split('')
-    .map((char) => String.fromCharCode(((char.charCodeAt(0) - 97 + shift) % 26) + 97))
-    .join('');
-
-  const mineSize = 4;
-  const mineBombs = new Set();
-  for (let i = 0; mineBombs.size < 4 && i < 20; i += 1) {
-    mineBombs.add(
-      `${seededNumber(seed, 70 + i * 2, 0, 3)},${seededNumber(seed, 71 + i * 2, 0, 3)}`
-    );
-  }
-  const clueCells = [];
-  for (let r = 0; r < mineSize; r += 1) {
-    for (let c = 0; c < mineSize; c += 1) {
-      if (mineBombs.has(`${r},${c}`)) continue;
-      const count = [-1, 0, 1]
-        .flatMap((dr) => [-1, 0, 1].map((dc) => [dr, dc]))
-        .filter(([dr, dc]) => dr || dc)
-        .filter(([dr, dc]) => mineBombs.has(`${r + dr},${c + dc}`)).length;
-      if (count > 0) clueCells.push({ r, c, count });
-    }
-  }
-  const mineClue = clueCells[seededNumber(seed, 80, 0, Math.max(0, clueCells.length - 1))] || {
-    r: 0,
-    c: 0,
-    count: 0,
-  };
-
-  const directions = ['up', 'right', 'down', 'left'];
-  const deltas = { up: [-1, 0], right: [0, 1], down: [1, 0], left: [0, -1] };
-  let cursor = { r: seededNumber(seed, 90, 1, 3), c: seededNumber(seed, 91, 1, 3) };
-  const circuitStart = { ...cursor };
-  const route = [];
-  for (let i = 0; i < 6; i += 1) {
-    const legal = directions.filter((direction) => {
-      const [dr, dc] = deltas[direction];
-      const next = { r: cursor.r + dr, c: cursor.c + dc };
-      return next.r >= 0 && next.r < 5 && next.c >= 0 && next.c < 5;
-    });
-    const direction = legal[seededNumber(seed, 100 + i, 0, legal.length - 1)];
-    const [dr, dc] = deltas[direction];
-    cursor = { r: cursor.r + dr, c: cursor.c + dc };
-    route.push(direction);
-  }
-
-  return [
-    {
-      id: 'mini-queens',
-      title: 'Mini Queens',
-      description:
-        'Complete the 5x5 queen layout. No two queens can share a row, column, or diagonal.',
-      prompt: {
-        size: 5,
-        lockedQueens: lockedRows.map((row) => ({ row, col: queenColumns[row] })),
-        missingRows,
-      },
-      inputType: 'coordinate-list',
-      placeholder: 'row,col; row,col; row,col',
-      reward: DAILY_ARCADE_REWARDS['mini-queens'],
-      answer: queenAnswer,
-    },
-    {
-      id: 'knight-gap',
-      title: 'Knight Gap',
-      description: 'A knight route has one missing stop. Fill the hidden coordinate.',
-      prompt: {
-        size: 5,
-        path: knightPath.map((cell, index) => (index === hiddenKnightIndex ? null : cell)),
-        hiddenIndex: hiddenKnightIndex + 1,
-      },
-      inputType: 'coordinate',
-      placeholder: 'row,col',
-      reward: DAILY_ARCADE_REWARDS['knight-gap'],
-      answer: knightAnswer,
-    },
-    {
-      id: 'nonogram-row',
-      title: 'Nonogram Row',
-      description: 'Rebuild the filled cells from the row clues. Use 1 for filled and 0 for empty.',
-      prompt: { length: nonogramBits.length, clues },
-      inputType: 'binary',
-      placeholder: 'Example: 101100010',
-      reward: DAILY_ARCADE_REWARDS['nonogram-row'],
-      answer: nonogramBits.join(''),
-    },
-    {
-      id: 'cipher-vault',
-      title: 'Cipher Vault',
-      description: 'Decode the Caesar-shifted vault word.',
-      prompt: { cipherText, shift },
-      inputType: 'text',
-      placeholder: 'decoded word',
-      reward: DAILY_ARCADE_REWARDS['cipher-vault'],
-      answer: cipherWord,
-    },
-    {
-      id: 'mine-clue',
-      title: 'Mine Clue',
-      description: 'Given the hidden mine map, enter the number shown by the selected safe cell.',
-      prompt: {
-        size: mineSize,
-        bombs: [...mineBombs],
-        clueCell: { row: mineClue.r, col: mineClue.c },
-      },
-      inputType: 'number',
-      placeholder: 'adjacent mine count',
-      reward: DAILY_ARCADE_REWARDS['mine-clue'],
-      answer: String(mineClue.count),
-    },
-    {
-      id: 'circuit-endpoint',
-      title: 'Circuit Endpoint',
-      description: 'Trace the route from the start node and enter the final coordinate.',
-      prompt: { size: 5, start: circuitStart, route },
-      inputType: 'coordinate',
-      placeholder: 'row,col',
-      reward: DAILY_ARCADE_REWARDS['circuit-endpoint'],
-      answer: `${cursor.r},${cursor.c}`,
-    },
-  ];
 }
 
 function validateMemoryPairs(board, pairs) {
@@ -487,20 +344,51 @@ function validateMatch3Moves(puzzle, moves) {
   return { correct: score >= MATCH3_TARGET, score };
 }
 
-function publicDailyArcadeGame(game, solved) {
-  const safeGame = { ...game };
-  delete safeGame.answer;
-  return { ...safeGame, solved };
+async function debitUserForBet(userId, bet, session) {
+  return User.findOneAndUpdate(
+    { _id: userId, balance: { $gte: bet } },
+    { $inc: { balance: -bet } },
+    { returnDocument: 'after', session }
+  );
 }
 
-async function debitUserForBet(userId, bet, populateInventory = false) {
-  const debit = await User.updateOne(
-    { _id: userId, balance: { $gte: bet } },
-    { $inc: { balance: -bet } }
-  );
-  if (debit.modifiedCount !== 1) return null;
-  const query = User.findById(userId);
-  return populateInventory ? query.populate('inventory.item') : query;
+async function playWager(userId, bet, title, resolve) {
+  const { user, result, payout } = await mongoose.connection.transaction(async (session) => {
+    const user = await debitUserForBet(userId, bet, session);
+    if (!user) throw gameError(400, 'Insufficient funds');
+
+    const { credited, ...result } = await resolve(user, session);
+    const won = result.won ?? result.win;
+    user.recordGameOutcome(won);
+    const payout = credited ?? result.payout;
+    const net = payout - bet;
+    if (net > 0) user.gamblingWon += net;
+    if (net < 0) user.gamblingLost -= net;
+    await user.save({ session });
+    return { user, result, payout };
+  });
+
+  if (result.won ?? result.win) {
+    await recordBigWin(user, title, payout, payout / bet);
+  }
+  return { ...result, balance: user.balance, winStreak: user.winStreak };
+}
+
+async function resolveTaxedWager(user, won, basePayout, session) {
+  user.casinoPlays += 1;
+  if (!won) return { payout: 0, tax: 0 };
+
+  const gross = Math.floor(basePayout * rewardMultiplier(user));
+  const result = taxedPayout(gross);
+  user.balance += result.payout;
+  user.casinoWins += 1;
+  await consumeOneShot(user, ['reward-multiplier'], session);
+  return result;
+}
+
+function sendWagerError(res, error, message) {
+  if (!error.status) console.error(message, error);
+  return res.status(error.status || 500).json({ message: error.status ? error.message : message });
 }
 
 function publicPuzzle(puzzle) {
@@ -659,86 +547,87 @@ function formatBlackjackState(progress, hideDealerHole = true) {
   };
 }
 
-async function loadOrCreateProgress(userId) {
-  let prog = await GameProgress.findOne({ user: userId });
-  if (!prog) {
-    prog = await GameProgress.create({ user: userId });
-  }
-  return prog;
+function loadOrCreateProgress(userId, session) {
+  const now = new Date();
+  return GameProgress.findOneAndUpdate(
+    { user: userId },
+    { $setOnInsert: { user: userId, createdAt: now, updatedAt: now } },
+    { upsert: true, returnDocument: 'after', session, timestamps: false }
+  );
 }
 
-async function settleBlackjack(user, prog, outcome, naturalBlackjack = false) {
-  const bet = Number(prog.blackjack?.bet) || 0;
+function settleBlackjack(user, game, outcome, naturalBlackjack = false) {
+  let payout = 0;
   if (outcome === 'player') {
-    user.balance += Math.round(bet * (naturalBlackjack ? 2.5 : 2));
-  } else if (outcome === 'push') {
-    user.balance += bet;
+    payout = Math.round(game.bet * (naturalBlackjack ? 2.5 : 2));
+    user.recordGameOutcome(true);
+  } else if (outcome === 'dealer') {
+    user.recordGameOutcome(false);
+  } else {
+    payout = game.bet;
   }
 
-  prog.blackjack.active = false;
-  prog.blackjack.finished = true;
-  prog.blackjack.result = outcome;
-  await Promise.all([user.save(), prog.save()]);
+  user.balance += payout;
+  game.active = false;
+  game.finished = true;
+  game.result = outcome;
+  return payout;
 }
 
-async function resolveBlackjackIfNeeded(user, prog) {
-  const playerTotal = scoreBlackjackHand(prog.blackjack.playerHand);
-  const dealerTotal = scoreBlackjackHand(prog.blackjack.dealerHand);
-  const playerNatural = prog.blackjack.playerHand.length === 2 && playerTotal === 21;
-  const dealerNatural = prog.blackjack.dealerHand.length === 2 && dealerTotal === 21;
+function resolveBlackjackIfNeeded(user, game) {
+  const playerNatural = scoreBlackjackHand(game.playerHand) === 21;
+  const dealerNatural = scoreBlackjackHand(game.dealerHand) === 21;
+  if (playerNatural && dealerNatural) return settleBlackjack(user, game, 'push');
+  if (playerNatural) return settleBlackjack(user, game, 'player', true);
+  if (dealerNatural) return settleBlackjack(user, game, 'dealer');
+  return 0;
+}
 
-  if (playerNatural || dealerNatural) {
-    if (playerNatural && dealerNatural) {
-      await settleBlackjack(user, prog, 'push');
-    } else if (playerNatural) {
-      await settleBlackjack(user, prog, 'player', true);
-    } else {
-      await settleBlackjack(user, prog, 'dealer');
-    }
-    return true;
+async function actOnBlackjack(userId, action) {
+  const { user, blackjack, payout } = await mongoose.connection.transaction(async (session) => {
+    const prog = await loadOrCreateProgress(userId, session);
+    const user = await User.findById(userId).session(session);
+    if (!user) throw gameError(404, 'User not found');
+    const payout = action(user, prog);
+    await prog.save({ session });
+    if (user.isModified()) await user.save({ session });
+    return { user, blackjack: formatBlackjackState(prog), payout };
+  });
+
+  if (blackjack.result === 'player') {
+    await recordBigWin(user, 'Blackjack win', payout, payout / blackjack.bet);
   }
+  return { balance: user.balance, blackjack, payout, winStreak: user.winStreak };
+}
 
-  return false;
+function activeBlackjack(prog) {
+  if (!prog.blackjack?.active || prog.blackjack.finished) {
+    throw gameError(400, 'No active blackjack hand');
+  }
+  return prog.blackjack;
 }
 
 exports.getProgress = async (req, res) => {
   try {
-    let prog = await GameProgress.findOne({ user: req.user.id }).lean();
-    if (!prog) {
-      prog = await GameProgress.create({ user: req.user.id });
-      prog = prog.toObject();
-    }
+    const prog = await loadOrCreateProgress(req.user.id).lean();
 
-    const spinnerConfigs = {
-      spinner: {
-        rewardOptions: [0, 10, 20, 30, 50, 75, 100, 150, 200],
-        weights: [10, 20, 25, 20, 10, 8, 5, 1, 1],
-      },
-      spinner12: {
-        rewardOptions: [0, 50, 100, 150, 250, 400, 600, 900, 1200],
-        weights: [15, 25, 30, 15, 10, 4, 1, 0.5, 0.5],
-      },
-      spinnerDaily: {
-        rewardOptions: [0, 200, 400, 600, 1000, 1500, 2000, 3000, 4000],
-        weights: [10, 20, 25, 20, 10, 8, 5, 1, 1],
-      },
-      spinnerWeekly: {
-        rewardOptions: [0, 500, 1000, 1500, 2500, 4000, 6000, 8000, 10000],
-        weights: [10, 20, 25, 20, 10, 8, 5, 1, 1],
-      },
-    };
+    const spinnerConfigs = Object.fromEntries(Object.entries(SPINNERS).map(
+      ([tier, { rewardOptions, weights }]) => [tier, { rewardOptions, weights }]
+    ));
+    const unlockedGames = (prog.unlockedGames || [])
+      .filter((game) => game !== 'click-frenzy' && game !== 'daily-arcade');
 
     return res.json({
-      unlockedGames: prog.unlockedGames,
+      unlockedGames: [...new Set([...unlockedGames, 'plinko', 'tower', 'puzzles'])],
       blackjack: formatBlackjackState(prog),
       cooldowns: {
         spinner: prog.cooldowns?.spinner?.toISOString() || null,
         spinner12: prog.cooldowns?.spinner12?.toISOString() || null,
         spinnerDaily: prog.cooldowns?.spinnerDaily?.toISOString() || null,
         spinnerWeekly: prog.cooldowns?.spinnerWeekly?.toISOString() || null,
-        clickFrenzy: prog.cooldowns?.clickFrenzy?.toISOString() || null,
       },
       spinners: spinnerConfigs,
+      readySpinners: countReadySpinners(prog.cooldowns),
       rpsStats: {
         wins: prog.rpsWins || 0,
         games: prog.rpsGames || 0,
@@ -748,13 +637,12 @@ exports.getProgress = async (req, res) => {
         resetAt: prog.puzzleRushResetAt?.toISOString() || null,
       },
       gambling: {
-        won: prog.gamblingWon || 0,
-        lost: prog.gamblingLost || 0,
+        won: req.user.gamblingWon || 0,
+        lost: req.user.gamblingLost || 0,
       },
       plays: {
         minefield: req.user.minefieldPlays || 0,
         spinner: req.user.spinnerPlays || 0,
-        clickFrenzy: req.user.clickFrenzyPlays || 0,
         casino: req.user.casinoPlays || 0,
         roulette: req.user.roulettePlays || 0,
         coinFlip: req.user.coinFlipPlays || 0,
@@ -769,311 +657,112 @@ exports.getProgress = async (req, res) => {
   }
 };
 
-async function spinTiered(req, res, opts) {
-  const { cooldownField, cooldownMs, rewardOptions, weights } = opts;
+async function spinTiered(req, res, tier) {
+  const { cooldownMs, rewardOptions, weights } = SPINNERS[tier];
   try {
     const userId = req.user.id;
-    const prog = await GameProgress.findOne({ user: userId });
-    if (!prog) return res.status(404).json({ message: 'Game progress not found' });
-
-    const now = new Date();
-    const nextSpin = prog.cooldowns[cooldownField];
-    if (nextSpin && now < nextSpin) {
-      return res.status(429).json({ message: 'Come back later!' });
+    try {
+      await loadOrCreateProgress(userId);
+    } catch (error) {
+      // A concurrent first spin may have just created the unique progress row.
+      if (error.code !== 11000) throw error;
     }
+    const result = await mongoose.connection.transaction(async (session) => {
+      const now = new Date();
+      const nextSpin = new Date(now.getTime() + cooldownMs);
+      const field = 'cooldowns.' + tier;
+      const claimed = await GameProgress.findOneAndUpdate(
+        { user: userId, $or: [{ [field]: null }, { [field]: { $lte: now } }] },
+        { $set: { [field]: nextSpin } },
+        { session }
+      );
+      if (!claimed) throw gameError(429, 'Come back later!');
 
-    const totalW = weights.reduce((a, b) => a + b, 0);
-    let roll = Math.random() * totalW,
-      cum = 0,
-      reward = 0;
-    for (let i = 0; i < rewardOptions.length; i++) {
-      cum += weights[i];
-      if (roll < cum) {
-        reward = rewardOptions[i];
-        break;
-      }
-    }
-
-    const user = await User.findById(userId).populate('inventory.item');
-
-    const mult = rewardMultiplier(user);
-    await consumeOneShot(user, ['reward-multiplier']);
-    user.balance += Math.round(reward * mult);
-    user.spinnerPlays = (user.spinnerPlays || 0) + 1;
-    await user.save();
-
-    prog.cooldowns[cooldownField] = new Date(now.getTime() + cooldownMs);
-    await prog.save();
-
-    return res.json({
-      reward,
-      nextSpin: prog.cooldowns[cooldownField].toISOString(),
-      balance: user.balance,
+      let roll = Math.random() * weights.reduce((sum, weight) => sum + weight, 0);
+      const wedgeIndex = weights.findIndex((weight) => (roll -= weight) < 0);
+      const baseReward = rewardOptions[wedgeIndex];
+      const user = await User.findById(userId).session(session);
+      if (!user) throw gameError(404, 'User not found');
+      const reward = Math.round(baseReward * rewardMultiplier(user));
+      await consumeOneShot(user, ['reward-multiplier'], session);
+      user.balance += reward;
+      await user.save({ session });
+      return {
+        reward, baseReward, boostedProfit: reward - baseReward, wedgeIndex,
+        options: rewardOptions, tier, nextSpin: nextSpin.toISOString(), balance: user.balance,
+      };
     });
-  } catch (err) {
-    console.error(`Spinner ${opts.cooldownField} error:`, err);
-    return res.status(500).json({ message: 'Something went wrong' });
+    return res.json(result);
+  } catch (error) {
+    return sendWagerError(res, error, 'Spinner failed');
   }
 }
 
-exports.spinSpinner = (req, res) =>
-  spinTiered(req, res, {
-    cooldownField: 'spinner',
-    cooldownMs: 1 * 60 * 60 * 1000, // 1h
-    rewardOptions: [0, 10, 20, 30, 50, 75, 100, 150, 200],
-    weights: [10, 20, 25, 20, 10, 8, 5, 1, 1],
-  });
-
-exports.spinSpinner12 = (req, res) =>
-  spinTiered(req, res, {
-    cooldownField: 'spinner12',
-    cooldownMs: 12 * 60 * 60 * 1000, // 12h
-    rewardOptions: [0, 50, 100, 150, 250, 400, 600, 900, 1200],
-    weights: [15, 25, 30, 15, 10, 4, 1, 0.5, 0.5],
-  });
-
-exports.spinSpinnerDaily = (req, res) =>
-  spinTiered(req, res, {
-    cooldownField: 'spinnerDaily',
-    cooldownMs: 24 * 60 * 60 * 1000, // 24h
-    rewardOptions: [0, 200, 400, 600, 1000, 1500, 2000, 3000, 4000],
-    weights: [10, 20, 25, 20, 10, 8, 5, 1, 1],
-  });
-
-exports.spinSpinnerWeekly = (req, res) =>
-  spinTiered(req, res, {
-    cooldownField: 'spinnerWeekly',
-    cooldownMs: 7 * 24 * 60 * 60 * 1000, // 7d
-    rewardOptions: [0, 500, 1000, 1500, 2500, 4000, 6000, 8000, 10000],
-    weights: [10, 20, 25, 20, 10, 8, 5, 1, 1],
-  });
-
-exports.getFrenzyStats = async (req, res) => {
-  try {
-    const userId = req.user.id;
-    let prog = await GameProgress.findOne({ user: userId });
-    if (!prog) prog = await GameProgress.create({ user: userId });
-
-    const now = new Date();
-    if (!prog.frenzyResetAt || now - prog.frenzyResetAt >= 60 * 60 * 1000) {
-      prog.frenzyResetAt = now;
-      prog.frenzyTotal = 0;
-      await prog.save();
-    }
-
-    const user = await User.findById(userId);
-    return res.json({
-      frenzyTotal: prog.frenzyTotal,
-      frenzyResetAt: prog.frenzyResetAt.toISOString(),
-      balance: user.balance,
-    });
-  } catch (err) {
-    console.error('Click Frenzy GET error:', err);
-    return res.status(500).json({ message: 'Something went wrong' });
-  }
-};
-
-exports.playFrenzy = async (req, res) => {
-  try {
-    const userId = req.user.id;
-    let prog = await GameProgress.findOne({ user: userId });
-    if (!prog) {
-      prog = await GameProgress.create({
-        user: userId,
-        frenzyTotal: 0,
-        frenzyResetAt: new Date(),
-      });
-    }
-
-    const now = Date.now();
-    if (!prog.frenzyResetAt || now - prog.frenzyResetAt >= 3600_000) {
-      prog.frenzyResetAt = new Date();
-      prog.frenzyTotal = 0;
-    }
-
-    const clicks = Math.max(0, parseInt(req.body.clicks, 10) || 0);
-    if (clicks < 1) {
-      return res.status(400).json({ message: 'At least one click is required' });
-    }
-    const emoji = req.body.emoji;
-    const remaining = MAX_FRENZY_PER_HOUR - prog.frenzyTotal;
-    if (remaining <= 0) {
-      await prog.save();
-      return res.status(429).json({ message: 'Hourly limit reached!' });
-    }
-
-    const usedClicks = Math.min(clicks, remaining);
-    prog.frenzyTotal += usedClicks;
-    await prog.save();
-
-    const baseReward = ICON_REWARDS[emoji] || 5;
-    const userDoc = await User.findById(userId).populate('inventory.item');
-
-    const boostedProfit = Math.round(baseReward * (rewardMultiplier(userDoc) - 1));
-    await consumeOneShot(userDoc, ['reward-multiplier']);
-    const reward = baseReward + boostedProfit;
-    userDoc.balance += reward;
-    userDoc.clickFrenzyPlays = (userDoc.clickFrenzyPlays || 0) + 1;
-    await userDoc.save();
-
-    return res.json({
-      baseReward,
-      boostedProfit,
-      reward,
-      frenzyTotal: prog.frenzyTotal,
-      frenzyResetAt: prog.frenzyResetAt.toISOString(),
-      balance: userDoc.balance,
-    });
-  } catch (err) {
-    console.error('Click Frenzy error:', err);
-    return res.status(500).json({ message: 'Something went wrong' });
-  }
-};
+exports.spinSpinner = (req, res) => spinTiered(req, res, 'spinner');
+exports.spinSpinner12 = (req, res) => spinTiered(req, res, 'spinner12');
+exports.spinSpinnerDaily = (req, res) => spinTiered(req, res, 'spinnerDaily');
+exports.spinSpinnerWeekly = (req, res) => spinTiered(req, res, 'spinnerWeekly');
 
 exports.playCasino = async (req, res) => {
+  const bet = parseBet(req.body?.betAmount);
+  if (!bet) return res.status(400).json({ message: 'Invalid bet amount' });
   try {
-    const userId = req.user.id;
-    const betAmount = parseFloat(req.body.betAmount);
-    if (!betAmount || betAmount <= 0) {
-      return res.status(400).json({ message: 'Invalid bet amount' });
-    }
-
-    const user = await debitUserForBet(userId, betAmount);
-    if (!user) {
-      return res.status(400).json({ message: 'Insufficient funds' });
-    }
-
-    user.casinoPlays = (user.casinoPlays || 0) + 1;
-    await user.save();
-
-    const win = Math.random() < 0.5;
-    let payout = 0,
-      boostedProfit = 0;
-    if (win) {
-      const baseProfit = betAmount; // win pays 2×, so profit = betAmount
-      const mult = rewardMultiplier(user);
-      boostedProfit = Math.round(baseProfit * (mult - 1));
-      user.balance += betAmount + baseProfit + boostedProfit;
-      user.gamblingWon = (user.gamblingWon || 0) + (baseProfit + boostedProfit);
-      await consumeOneShot(user, ['reward-multiplier']);
-      await user.save();
-      payout = betAmount * 2 + boostedProfit;
-    } else {
-      user.gamblingLost = (user.gamblingLost || 0) + betAmount;
-      await user.save();
-    }
-
-    return res.json({
-      win,
-      wager: betAmount,
-      payout,
-      boostedProfit,
-      balance: user.balance,
-    });
-  } catch (err) {
-    console.error('Casino error:', err);
-    return res.status(500).json({ message: 'Something went wrong' });
+    return res.json(await playWager(req.user.id, bet, 'Casino win', async (user, session) => {
+      const win = Math.random() < 0.5;
+      user.casinoPlays += 1;
+      if (win) user.casinoWins += 1;
+      return { win, wager: bet, ...await settleBoostedPayout(user, bet, win, 2, session) };
+    }));
+  } catch (error) {
+    return sendWagerError(res, error, 'Casino failed');
   }
 };
+
+async function settleBoostedPayout(user, bet, win, multiplier, session) {
+  if (!win) return { payout: 0, boostedProfit: 0 };
+  const payout = bet * multiplier;
+  const boostedProfit = Math.round((payout - bet) * (rewardMultiplier(user) - 1));
+  user.balance += payout + boostedProfit;
+  await consumeOneShot(user, ['reward-multiplier'], session);
+  return { payout: payout + boostedProfit, boostedProfit };
+}
 
 exports.playRoulette = async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { betAmount, color } = req.body;
-    const amt = parseFloat(betAmount);
-    if (!amt || amt <= 0 || !['red', 'black', 'green'].includes(color)) {
+    const { betAmount, color } = req.body || {};
+    const bet = parseBet(betAmount);
+    if (!bet || !['red', 'black', 'green'].includes(color)) {
       return res.status(400).json({ message: 'Invalid bet or color' });
     }
 
-    const user = await debitUserForBet(userId, amt, true);
-    if (!user) {
-      return res.status(400).json({ message: 'Insufficient funds' });
-    }
-
-    user.roulettePlays = (user.roulettePlays || 0) + 1;
-    await user.save();
-
-    const slot = Math.floor(Math.random() * 37);
-    let resultColor = slot === 0 ? 'green' : slot <= 18 ? 'red' : 'black';
-    const win = resultColor === color;
-    let payout = 0,
-      boostedProfit = 0;
-    if (win) {
-      const baseProfit = color === 'green' ? amt * 14 - amt : amt * 2 - amt;
-      const mult = rewardMultiplier(user);
-      boostedProfit = Math.round(baseProfit * (mult - 1));
-      user.balance += amt + baseProfit + boostedProfit;
-      user.gamblingWon = (user.gamblingWon || 0) + (baseProfit + boostedProfit);
-      await consumeOneShot(user, ['reward-multiplier']);
-      await user.save();
-      payout = (color === 'green' ? amt * 14 : amt * 2) + boostedProfit;
-    } else {
-      user.gamblingLost = (user.gamblingLost || 0) + amt;
-      await user.save();
-    }
-
-    return res.json({
-      win,
-      wager: amt,
-      choice: color,
-      result: resultColor,
-      payout,
-      boostedProfit,
-      balance: user.balance,
-    });
-  } catch (err) {
-    console.error('Roulette error:', err);
-    return res.status(500).json({ message: 'Something went wrong' });
+    return res.json(await playWager(req.user.id, bet, 'Roulette win', async (user, session) => {
+      const slot = Math.floor(Math.random() * 37);
+      const resultColor = slot === 0 ? 'green' : slot <= 18 ? 'red' : 'black';
+      const win = resultColor === color;
+      const payout = await settleBoostedPayout(user, bet, win, color === 'green' ? 14 : 2, session);
+      return { win, wager: bet, choice: color, result: resultColor, ...payout };
+    }));
+  } catch (error) {
+    return sendWagerError(res, error, 'Roulette failed');
   }
 };
 
 exports.playCoinFlip = async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { betAmount, guess } = req.body;
-    const amt = parseFloat(betAmount);
-    if (!amt || amt <= 0 || !['heads', 'tails'].includes(guess)) {
+    const { betAmount, guess } = req.body || {};
+    const bet = parseBet(betAmount);
+    if (!bet || !['heads', 'tails'].includes(guess)) {
       return res.status(400).json({ message: 'Invalid bet or guess' });
     }
 
-    const user = await debitUserForBet(userId, amt, true);
-    if (!user) {
-      return res.status(400).json({ message: 'Insufficient funds' });
-    }
-
-    user.coinFlipPlays = (user.coinFlipPlays || 0) + 1;
-    await user.save();
-
-    const result = Math.random() < 0.5 ? 'heads' : 'tails';
-    const win = result === guess;
-    let payout = 0,
-      boostedProfit = 0;
-    if (win) {
-      const baseProfit = amt * 2 - amt;
-      const mult = rewardMultiplier(user);
-      boostedProfit = Math.round(baseProfit * (mult - 1));
-      user.balance += amt + baseProfit + boostedProfit;
-      user.gamblingWon = (user.gamblingWon || 0) + (baseProfit + boostedProfit);
-      await consumeOneShot(user, ['reward-multiplier']);
-      await user.save();
-      payout = amt * 2 + boostedProfit;
-    } else {
-      user.gamblingLost = (user.gamblingLost || 0) + amt;
-      await user.save();
-    }
-
-    return res.json({
-      win,
-      wager: amt,
-      guess,
-      result,
-      payout,
-      boostedProfit,
-      balance: user.balance,
-    });
-  } catch (err) {
-    console.error('Coin Flip error:', err);
-    return res.status(500).json({ message: 'Something went wrong' });
+    return res.json(await playWager(req.user.id, bet, 'Coin Flip win', async (user, session) => {
+      const result = Math.random() < 0.5 ? 'heads' : 'tails';
+      const win = result === guess;
+      const payout = await settleBoostedPayout(user, bet, win, 2, session);
+      return { win, wager: bet, guess, result, ...payout };
+    }));
+  } catch (error) {
+    return sendWagerError(res, error, 'Coin Flip failed');
   }
 };
 
@@ -1191,113 +880,97 @@ function matchesCombo(combo, reel) {
 exports.playSlots = async (req, res) => {
   try {
     const userId = req.user.id;
-    const { betAmount } = req.body;
-    const amt = parseFloat(betAmount);
-    if (!amt || amt <= 0) {
+    const { betAmount } = req.body || {};
+    const amt = parseBet(betAmount);
+    if (!amt) {
       return res.status(400).json({ message: 'Invalid bet amount' });
     }
 
-    const user = await User.findById(userId).populate('inventory.item');
-    const luckBuffs = await getUserBuffs(user, ['slots-luck']);
-    let guaranteedWin = false;
-    if (luckBuffs.length) {
-      const boost = luckBuffs.reduce((s, b) => s + b.effectValue, 0);
-      if (Math.random() < boost / 100) guaranteedWin = true;
-      await consumeOneShot(user, ['slots-luck']);
-      await user.save();
-    }
-
-    const debitUser = await debitUserForBet(userId, amt, true);
-    if (!debitUser) {
-      return res.status(400).json({ message: 'Insufficient funds' });
-    }
-    user.balance = debitUser.balance;
-    user.slotsPlays = (user.slotsPlays || 0) + 1;
-    await user.save();
-
-    let reel;
-    if (guaranteedWin) {
-      const winners = Object.entries(MULTIPLIERS)
-        .filter(([, m]) => m > 0)
-        .map(([s]) => s);
-      const pick = winners[Math.floor(Math.random() * winners.length)];
-      reel = [pick, pick, pick];
-    } else {
-      reel = Array.from({ length: 3 }, () => SYMBOLS[Math.floor(Math.random() * SYMBOLS.length)]);
-    }
-
-    const counts = reel.reduce((a, s) => {
-      a[s] = (a[s] || 0) + 1;
-      return a;
-    }, {});
-    let win = false,
-      payout = 0,
-      comboName = null;
-    for (let combo of SPECIAL_COMBOS) {
-      if (matchesCombo(combo, reel) && (!combo.matchTwoOnly || Object.values(counts).includes(2))) {
-        win = true;
-        payout = Math.floor(amt * combo.multiplier);
-        comboName = combo.name;
-        break;
+    const result = await playWager(userId, amt, 'Slots win', async (user, session) => {
+      const luckBuffs = getUserBuffs(user, ['slots-luck']);
+      let guaranteedWin = false;
+      if (luckBuffs.length) {
+        const boost = luckBuffs.reduce((sum, buff) => sum + buff.effectValue, 0);
+        guaranteedWin = Math.random() < boost / 100;
+        await consumeOneShot(user, ['slots-luck'], session);
       }
-    }
-    if (!win) {
-      for (let sym in counts) {
-        if (counts[sym] === 3) {
+      user.slotsPlays += 1;
+
+      let reel;
+      if (guaranteedWin) {
+        const winners = Object.entries(MULTIPLIERS)
+          .filter(([, m]) => m > 0)
+          .map(([s]) => s);
+        const pick = winners[Math.floor(Math.random() * winners.length)];
+        reel = [pick, pick, pick];
+      } else {
+        reel = Array.from({ length: 3 }, () => SYMBOLS[Math.floor(Math.random() * SYMBOLS.length)]);
+      }
+
+      const counts = reel.reduce((a, s) => {
+        a[s] = (a[s] || 0) + 1;
+        return a;
+      }, {});
+      let win = false,
+        payout = 0,
+        comboName = null;
+      for (let combo of SPECIAL_COMBOS) {
+        if (matchesCombo(combo, reel) && (!combo.matchTwoOnly || Object.values(counts).includes(2))) {
           win = true;
-          payout = Math.floor(amt * (MULTIPLIERS[sym] || 1));
+          payout = Math.floor(amt * combo.multiplier);
+          comboName = combo.name;
           break;
         }
       }
-    }
-    if (!win) {
-      for (let sym in counts) {
-        if (counts[sym] === 2 && MULTIPLIERS[sym]) {
-          win = true;
-          payout = Math.floor(amt * ((MULTIPLIERS[sym] || 1) / 2));
-          break;
+      if (!win) {
+        for (let sym in counts) {
+          if (counts[sym] === 3) {
+            win = true;
+            payout = Math.floor(amt * (MULTIPLIERS[sym] || 1));
+            break;
+          }
         }
       }
-    }
+      if (!win) {
+        for (let sym in counts) {
+          if (counts[sym] === 2 && MULTIPLIERS[sym]) {
+            win = true;
+            payout = Math.floor(amt * ((MULTIPLIERS[sym] || 1) / 2));
+            break;
+          }
+        }
+      }
 
-    let boostedProfit = 0;
-    if (win && payout > 0) {
-      const baseProfit = payout - amt;
-      const mult = rewardMultiplier(user);
-      boostedProfit = Math.round(baseProfit * (mult - 1));
-      user.balance += payout + boostedProfit;
-      user.gamblingWon = (user.gamblingWon || 0) + (baseProfit + boostedProfit);
-      await consumeOneShot(user, ['reward-multiplier']);
-      await user.save();
-    } else if (!win) {
-      user.gamblingLost = (user.gamblingLost || 0) + amt;
-      await user.save();
-    }
+      let boostedProfit = 0;
+      if (win) user.slotsWins += 1;
+      if (win && payout > 0) {
+        const baseProfit = payout - amt;
+        boostedProfit = Math.round(baseProfit * (rewardMultiplier(user) - 1));
+        user.balance += payout + boostedProfit;
+        await consumeOneShot(user, ['reward-multiplier'], session);
+      }
 
-    return res.json({
-      reel,
-      win,
-      payout,
-      boostedProfit,
-      combo: comboName,
-      balance: user.balance,
+      return { reel, win, payout, boostedProfit, combo: comboName, credited: payout + boostedProfit };
     });
-  } catch (err) {
-    console.error('Slots error:', err);
-    return res.status(500).json({ message: 'Something went wrong' });
+    return res.json(result);
+  } catch (error) {
+    return sendWagerError(res, error, 'Slots failed');
   }
 };
 
 exports.getRPSInvites = async (req, res) => {
   try {
-    const invites = await RPSChallenge.find({ to: req.user.id })
+    const invites = await RPSChallenge.find(activeRpsInvites(req.user.id))
+      .sort({ createdAt: -1, _id: -1 })
       .populate('from', 'username')
       .lean();
 
-    const output = invites.map((inv) => ({
+    const output = invites.filter((inv) => inv.from).map((inv) => ({
       _id: inv._id,
+      inviteId: inv._id,
       fromUsername: inv.from.username,
       buyIn: inv.buyIn,
+      expiresAt: new Date(inv.createdAt.getTime() + DAY_MS),
     }));
 
     return res.json(output);
@@ -1306,6 +979,10 @@ exports.getRPSInvites = async (req, res) => {
     return res.status(500).json({ message: 'Failed to load invites' });
   }
 };
+
+function activeRpsInvites(userId) {
+  return { to: userId, createdAt: { $gt: new Date(Date.now() - DAY_MS) } };
+}
 
 exports.getRPSStats = async (req, res) => {
   try {
@@ -1346,215 +1023,171 @@ exports.getRPSBots = async (req, res) => {
   }
 };
 
+function rpsOutcome(pick, otherPick) {
+  if (pick === otherPick) return 'draw';
+  return RPS_BEATS[pick] === otherPick ? 'win' : 'lose';
+}
+
+async function settleRpsPlayer(user, opponent, pick, otherPick, bet, session) {
+  const outcome = rpsOutcome(pick, otherPick);
+  let payout = 0;
+  if (outcome === 'win') {
+    payout = Math.round(bet * 2 * rewardMultiplier(user));
+    user.balance += payout;
+    user.gamblingWon += payout - bet;
+    user.rpsWins += 1;
+    user.recordGameOutcome(true);
+    await consumeOneShot(user, ['reward-multiplier'], session);
+  } else if (outcome === 'lose') {
+    user.gamblingLost += bet;
+    user.recordGameOutcome(false);
+  } else {
+    user.balance += bet;
+  }
+  user.rpsPlays += 1;
+  user.rpsHistory.push({
+    opponent: opponent.name,
+    opponentType: opponent.type,
+    opponentMood: opponent.mood,
+    buyIn: bet,
+    yourPick: pick,
+    theirPick: otherPick,
+    outcome,
+  });
+
+  await user.save({ session });
+  await GameProgress.updateOne(
+    { user: user._id },
+    { $inc: { rpsGames: 1, ...(outcome === 'win' ? { rpsWins: 1 } : {}) } },
+    { upsert: true, session }
+  );
+  return payout;
+}
+
+async function playRpsBot(userId, bot, bet, userPick) {
+  const { user, oppPick, winner, outcome, payout } = await mongoose.connection.transaction(async (session) => {
+    const user = await debitUserForBet(userId, bet, session);
+    if (!user) throw gameError(400, 'You have insufficient funds');
+
+    const oppPick = getBotChoice(bot, userPick);
+    const outcome = rpsOutcome(userPick, oppPick);
+    const winner = outcome === 'win' ? userId : outcome === 'lose' ? bot.name : null;
+    const payout = await settleRpsPlayer(
+      user, { name: bot.name, type: 'bot', mood: bot.mood }, userPick, oppPick, bet, session
+    );
+    return { user, oppPick, winner, outcome, payout };
+  });
+
+  if (payout) await recordBigWin(user, 'RPS win', payout, payout / bet);
+  await recordRpsMarketOutcome(
+    bot.name,
+    outcome === 'draw' ? 'draw' : outcome === 'lose' ? 'win' : 'lose'
+  );
+  return {
+    userPick,
+    oppPick,
+    winner,
+    opponent: bot.name,
+    opponentType: 'bot',
+    opponentMood: bot.mood,
+    quip: bot.quip,
+    buyIn: bet,
+    payout,
+    balance: user.balance,
+    winStreak: user.winStreak,
+    opponentBalance: null,
+  };
+}
+
 exports.playRPS = async (req, res) => {
   try {
-    const { opponentUsername, buyIn, userChoice } = req.body;
-    const requestedOpponent = String(opponentUsername || '').trim();
-    const buyInAmount = parseBet(buyIn);
-    if (!requestedOpponent || !buyInAmount || !['rock', 'paper', 'scissors'].includes(userChoice)) {
+    const { opponentUsername, opponentType, buyIn, userChoice, inviteId } = req.body || {};
+    if (!['rock', 'paper', 'scissors'].includes(userChoice) ||
+        (opponentType !== undefined && !['user', 'bot'].includes(opponentType)) ||
+        (inviteId != null && !mongoose.isObjectIdOrHexString(inviteId))) {
       return res.status(400).json({ message: 'Invalid parameters' });
     }
 
     const challengerId = req.user.id;
-    const bot = findRpsBot(requestedOpponent);
-    const opponent = bot ? null : await findRpsOpponent(requestedOpponent);
-    if (!bot && !opponent) {
-      return res.status(400).json({ message: 'Opponent not found' });
-    }
-    if (opponent && String(opponent._id) === String(challengerId)) {
-      return res.status(400).json({ message: 'You cannot challenge yourself' });
-    }
-
-    const opponentId = opponent?._id?.toString();
-
-    if (bot) {
-      const user = await debitUserForBet(challengerId, buyInAmount);
-      if (!user) return res.status(400).json({ message: 'You have insufficient funds' });
-      user.rpsPlays = (user.rpsPlays || 0) + 1;
-
-      const botPick = getBotChoice(bot, userChoice);
-      let winner = null;
-      if (userChoice !== botPick) {
-        if (RPS_BEATS[userChoice] === botPick) {
-          winner = challengerId;
-        } else {
-          winner = bot.name;
-        }
+    let matchId = inviteId;
+    if (!matchId) {
+      const requestedOpponent = typeof opponentUsername === 'string' ? opponentUsername.trim() : '';
+      const buyInAmount = parseBet(buyIn);
+      if (!requestedOpponent || !buyInAmount) {
+        return res.status(400).json({ message: 'Invalid parameters' });
       }
+      const bot = opponentType !== 'user' && findRpsBot(requestedOpponent);
+      if (bot) return res.json(await playRpsBot(challengerId, bot, buyInAmount, userChoice));
+      if (opponentType === 'bot') return res.status(404).json({ message: 'Bot opponent not found' });
 
-      let payout = 0;
-      if (winner === challengerId) {
-        const pot = buyInAmount * 2;
-        const mult = rewardMultiplier(user);
-        const boosted = Math.round(pot * (mult - 1));
-        user.balance += pot + boosted;
-        user.gamblingWon = (user.gamblingWon || 0) + (pot + boosted - buyInAmount);
-        user.rpsWins = (user.rpsWins || 0) + 1;
-        await consumeOneShot(user, ['reward-multiplier']);
-        payout = pot + boosted;
-      } else if (winner === bot.name) {
-        user.gamblingLost = (user.gamblingLost || 0) + buyInAmount;
-      } else {
-        user.balance += buyInAmount;
+      const opponent = await findRpsOpponent(requestedOpponent);
+      if (!opponent) return res.status(400).json({ message: 'Opponent not found' });
+      if (opponent.id === challengerId) {
+        return res.status(400).json({ message: 'You cannot challenge yourself' });
       }
+      const incoming = await RPSChallenge.findOne({ ...activeRpsInvites(challengerId), from: opponent._id })
+        .sort({ createdAt: -1, _id: -1 })
+        .select('_id');
+      if (!incoming) {
+        const invite = await RPSChallenge.create({
+          from: challengerId, to: opponent._id, buyIn: buyInAmount, choice: userChoice,
+        });
+        return res.json({
+          message: `Challenge sent to ${opponent.username}.`,
+          inviteId: invite._id,
+          buyIn: invite.buyIn,
+          expiresAt: new Date(invite.createdAt.getTime() + DAY_MS),
+          balance: req.user.balance,
+        });
+      }
+      if (opponentType === 'user') {
+        return res.status(409).json({ message: 'This player already sent you a challenge. Select it to accept the recorded buy-in.' });
+      }
+      matchId = incoming._id;
+    }
 
-      user.rpsHistory = user.rpsHistory || [];
-      user.rpsHistory.push({
-        opponent: bot.name,
-        opponentType: 'bot',
-        opponentMood: bot.mood,
-        buyIn: buyInAmount,
-        yourPick: userChoice,
-        theirPick: botPick,
-        outcome: winner === challengerId ? 'win' : winner === bot.name ? 'lose' : 'draw',
-      });
-
-      await user.save();
-
-      await recordRpsMarketOutcome(bot.name, winner === challengerId);
-
-      await GameProgress.findOneAndUpdate(
-        { user: challengerId },
-        { $inc: { rpsGames: 1, ...(winner === challengerId ? { rpsWins: 1 } : {}) } },
-        { upsert: true }
+    const { user, opp, oppPick, winner, bet, payout } = await mongoose.connection.transaction(async (session) => {
+      const match = await RPSChallenge.findOneAndDelete(
+        { _id: matchId, ...activeRpsInvites(challengerId) }, { session }
       );
+      if (!match) throw gameError(409, 'Challenge already settled or expired');
+      const bet = parseBet(match.buyIn);
+      if (!bet) throw gameError(400, 'Invalid challenge buy-in');
 
-      return res.json({
-        userPick: userChoice,
-        oppPick: botPick,
-        winner,
-        opponent: bot.name,
-        opponentType: 'bot',
-        opponentMood: bot.mood,
-        quip: bot.quip,
-        payout,
-        balance: {
-          you: user.balance,
-          opponent: null,
-        },
-      });
-    }
+      const user = await debitUserForBet(challengerId, bet, session);
+      if (!user) throw gameError(400, 'You have insufficient funds');
+      const opp = await debitUserForBet(match.from, bet, session);
+      if (!opp) throw gameError(400, 'Opponent unavailable or has insufficient funds');
 
-    const invite = await RPSChallenge.findOne({
-      from: opponent._id,
-      to: challengerId,
+      const oppPick = match.choice;
+      const outcome = rpsOutcome(userChoice, oppPick);
+      const winner = outcome === 'win' ? challengerId : outcome === 'lose' ? opp.id : null;
+      const userPayout = await settleRpsPlayer(
+        user, { name: opp.username, type: 'user' }, userChoice, oppPick, bet, session
+      );
+      const opponentPayout = await settleRpsPlayer(
+        opp, { name: user.username, type: 'user' }, oppPick, userChoice, bet, session
+      );
+      return { user, opp, oppPick, winner, bet, payout: userPayout || opponentPayout };
     });
 
-    if (invite) {
-      const inviteBuyIn = parseBet(invite.buyIn);
-      if (!inviteBuyIn) return res.status(400).json({ message: 'Invalid challenge buy-in' });
-
-      const userDebit = await User.updateOne(
-        { _id: challengerId, balance: { $gte: inviteBuyIn } },
-        { $inc: { balance: -inviteBuyIn, rpsPlays: 1 } }
-      );
-      if (userDebit.modifiedCount !== 1)
-        return res.status(400).json({ message: 'You have insufficient funds' });
-
-      const oppDebit = await User.updateOne(
-        { _id: opponent._id, balance: { $gte: inviteBuyIn } },
-        { $inc: { balance: -inviteBuyIn, rpsPlays: 1 } }
-      );
-      if (oppDebit.modifiedCount !== 1) {
-        await User.findByIdAndUpdate(challengerId, {
-          $inc: { balance: inviteBuyIn, rpsPlays: -1 },
-        });
-        return res.status(400).json({ message: 'Opponent has insufficient funds' });
-      }
-
-      const [user, opp] = await Promise.all([
-        User.findById(challengerId),
-        User.findById(opponent._id),
-      ]);
-
-      const userPick = userChoice;
-      const oppPick = invite.choice;
-      let winner = null;
-      if (userPick !== oppPick) {
-        if (RPS_BEATS[userPick] === oppPick) {
-          winner = challengerId;
-        } else if (RPS_BEATS[oppPick] === userPick) {
-          winner = opponentId;
-        }
-      }
-
-      if (winner) {
-        const pot = inviteBuyIn * 2;
-        const winUser = winner === challengerId ? user : opp;
-        const mult = rewardMultiplier(winUser);
-        winUser.balance += Math.round(pot * mult);
-        winUser.gamblingWon = (winUser.gamblingWon || 0) + (pot * mult - inviteBuyIn);
-        await winUser.save();
-
-        await GameProgress.findOneAndUpdate(
-          { user: winner },
-          { $inc: { rpsWins: 1 } },
-          { upsert: true }
-        );
-      } else {
-        user.balance += inviteBuyIn;
-        opp.balance += inviteBuyIn;
-        await Promise.all([user.save(), opp.save()]);
-      }
-
-      await GameProgress.updateMany(
-        { user: { $in: [challengerId, opponent._id] } },
-        { $inc: { rpsGames: 1 } }
-      );
-
-      const outcomeUser = winner ? (winner === challengerId ? 'win' : 'lose') : 'draw';
-      const outcomeOpp = winner ? (winner === opponentId ? 'win' : 'lose') : 'draw';
-
-      user.rpsHistory = user.rpsHistory || [];
-      opp.rpsHistory = opp.rpsHistory || [];
-
-      user.rpsHistory.push({
-        opponent: opponent.username,
-        opponentType: 'user',
-        buyIn: inviteBuyIn,
-        yourPick: userPick,
-        theirPick: oppPick,
-        outcome: outcomeUser,
-      });
-
-      opp.rpsHistory.push({
-        opponent: user.username,
-        opponentType: 'user',
-        buyIn: inviteBuyIn,
-        yourPick: oppPick,
-        theirPick: userPick,
-        outcome: outcomeOpp,
-      });
-
-      await Promise.all([user.save(), opp.save()]);
-      await invite.deleteOne();
-
-      return res.json({
-        userPick,
-        oppPick,
-        winner,
-        opponent: opponent.username,
-        opponentType: 'user',
-        balance: {
-          you: user.balance,
-          opponent: opp.balance,
-        },
-      });
-    } else {
-      await RPSChallenge.create({
-        from: challengerId,
-        to: opponent._id,
-        buyIn: buyInAmount,
-        choice: userChoice,
-      });
-
-      return res.json({
-        message: `Challenge sent to ${opponent.username}. They have 5 minutes to accept by challenging you back.`,
-      });
+    if (payout) {
+      await recordBigWin(winner === challengerId ? user : opp, 'RPS win', payout, payout / bet);
     }
-  } catch (err) {
-    console.error('RPS error:', err);
-    return res.status(500).json({ message: 'Something went wrong' });
+    return res.json({
+      userPick: userChoice,
+      oppPick,
+      winner,
+      opponent: opp.username,
+      opponentType: 'user',
+      buyIn: bet,
+      payout: winner === challengerId ? payout : 0,
+      balance: user.balance,
+      winStreak: user.winStreak,
+      opponentBalance: opp.balance,
+    });
+  } catch (error) {
+    return sendWagerError(res, error, 'RPS failed');
   }
 };
 
@@ -1570,113 +1203,234 @@ exports.getBlackjackState = async (req, res) => {
 
 exports.startBlackjack = async (req, res) => {
   try {
-    const betAmount = Number(req.body.betAmount);
-    if (!betAmount || betAmount <= 0) {
+    const betAmount = parseBet(req.body?.betAmount);
+    if (!betAmount) {
       return res.status(400).json({ message: 'Invalid bet amount' });
     }
 
-    const prog = await loadOrCreateProgress(req.user.id);
-    if (prog.blackjack?.active && !prog.blackjack?.finished) {
-      return res.status(400).json({ message: 'Finish your current hand first' });
-    }
+    return res.json(await actOnBlackjack(req.user.id, (user, prog) => {
+      if (prog.blackjack?.active && !prog.blackjack.finished) {
+        throw gameError(400, 'Finish your current hand first');
+      }
+      if (user.balance < betAmount) throw gameError(400, 'Insufficient funds');
 
-    const user = await debitUserForBet(req.user.id, betAmount);
-    if (!user) {
-      return res.status(400).json({ message: 'Insufficient funds' });
-    }
-
-    prog.blackjack = {
-      active: true,
-      bet: betAmount,
-      deck: createBlackjackDeck(),
-      playerHand: [],
-      dealerHand: [],
-      finished: false,
-      result: null,
-    };
-
-    prog.blackjack.playerHand.push(prog.blackjack.deck.pop(), prog.blackjack.deck.pop());
-    prog.blackjack.dealerHand.push(prog.blackjack.deck.pop(), prog.blackjack.deck.pop());
-
-    await resolveBlackjackIfNeeded(user, prog);
-    if (!prog.blackjack.finished) {
-      await Promise.all([user.save(), prog.save()]);
-    }
-
-    res.json({
-      balance: user.balance,
-      blackjack: formatBlackjackState(prog),
-    });
-  } catch (err) {
-    console.error('Blackjack start error:', err);
-    res.status(500).json({ message: 'Failed to start blackjack' });
+      const deck = createBlackjackDeck();
+      prog.blackjack = {
+        active: true,
+        bet: betAmount,
+        playerHand: [deck.pop(), deck.pop()],
+        dealerHand: [deck.pop(), deck.pop()],
+        deck,
+        finished: false,
+        result: null,
+      };
+      user.balance -= betAmount;
+      return resolveBlackjackIfNeeded(user, prog.blackjack);
+    }));
+  } catch (error) {
+    return sendWagerError(res, error, 'Failed to start blackjack');
   }
 };
 
 exports.hitBlackjack = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
-    const prog = await loadOrCreateProgress(req.user.id);
-    const game = prog.blackjack || {};
-
-    if (!game.active || game.finished) {
-      return res.status(400).json({ message: 'No active blackjack hand' });
-    }
-
-    game.playerHand.push(game.deck.pop());
-    prog.blackjack = game;
-
-    const playerTotal = scoreBlackjackHand(game.playerHand);
-    if (playerTotal > 21) {
-      await settleBlackjack(user, prog, 'dealer');
-    } else {
-      await prog.save();
-    }
-
-    res.json({
-      balance: user.balance,
-      blackjack: formatBlackjackState(prog),
-    });
-  } catch (err) {
-    console.error('Blackjack hit error:', err);
-    res.status(500).json({ message: 'Failed to hit' });
+    return res.json(await actOnBlackjack(req.user.id, (user, prog) => {
+      const game = activeBlackjack(prog);
+      game.playerHand.push(game.deck.pop());
+      if (scoreBlackjackHand(game.playerHand) > 21) return settleBlackjack(user, game, 'dealer');
+      return 0;
+    }));
+  } catch (error) {
+    return sendWagerError(res, error, 'Failed to hit');
   }
 };
 
 exports.standBlackjack = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id);
-    const prog = await loadOrCreateProgress(req.user.id);
-    const game = prog.blackjack || {};
+    return res.json(await actOnBlackjack(req.user.id, (user, prog) => {
+      const game = activeBlackjack(prog);
+      while (scoreBlackjackHand(game.dealerHand) < 17 && game.deck.length > 0) {
+        game.dealerHand.push(game.deck.pop());
+      }
 
-    if (!game.active || game.finished) {
-      return res.status(400).json({ message: 'No active blackjack hand' });
-    }
+      const playerTotal = scoreBlackjackHand(game.playerHand);
+      const dealerTotal = scoreBlackjackHand(game.dealerHand);
+      if (dealerTotal > 21 || playerTotal > dealerTotal) return settleBlackjack(user, game, 'player');
+      return settleBlackjack(user, game, playerTotal === dealerTotal ? 'push' : 'dealer');
+    }));
+  } catch (error) {
+    return sendWagerError(res, error, 'Failed to stand');
+  }
+};
 
-    while (scoreBlackjackHand(game.dealerHand) < 17 && game.deck.length > 0) {
-      game.dealerHand.push(game.deck.pop());
-    }
+function crashMultiplierAt(elapsedMs) {
+  return Math.max(1, Math.floor(Math.exp(CRASH_CURVE_RATE * (elapsedMs / 1000)) * 100) / 100);
+}
 
-    const playerTotal = scoreBlackjackHand(game.playerHand);
-    const dealerTotal = scoreBlackjackHand(game.dealerHand);
+function generateCrashPoint() {
+  const roll = Math.max(0.000001, Math.random());
+  return Math.max(1, Math.min(50, Math.floor((0.97 / roll) * 100) / 100));
+}
 
-    if (dealerTotal > 21) {
-      await settleBlackjack(user, prog, 'player');
-    } else if (playerTotal > dealerTotal) {
-      await settleBlackjack(user, prog, 'player');
-    } else if (playerTotal < dealerTotal) {
-      await settleBlackjack(user, prog, 'dealer');
-    } else {
-      await settleBlackjack(user, prog, 'push');
-    }
+async function settleCrash(round, user, cashedOutAt, settledAt, session) {
+  const won = cashedOutAt !== null;
+  round.status = won ? 'cashed_out' : 'busted';
+  round.cashedOutAt = cashedOutAt;
+  round.settledAt = settledAt;
+  user.recordGameOutcome(won);
 
-    res.json({
-      balance: user.balance,
-      blackjack: formatBlackjackState(prog),
+  if (won) {
+    const gross = Math.floor(round.betAmount * cashedOutAt * rewardMultiplier(user));
+    const { payout, tax } = taxedPayout(gross);
+    round.payout = payout;
+    round.tax = tax;
+    user.balance += payout;
+    user.casinoWins += 1;
+    user.gamblingWon += Math.max(0, payout - round.betAmount);
+    await consumeOneShot(user, ['reward-multiplier'], session);
+  } else {
+    user.gamblingLost += round.betAmount;
+  }
+
+  await user.save({ session });
+  await round.save({ session });
+}
+
+async function reconcileLiveCrash(round, user, requestedAt, session, { manual = false, target = null } = {}) {
+  const serverMult = crashMultiplierAt(requestedAt - round.startedAt);
+  const stillRunning = serverMult <= round.crashPoint * CRASH_GRACE;
+  const auto = round.autoCashout;
+  let cashedOutAt = null;
+  if (auto != null && auto <= round.crashPoint && serverMult >= auto) {
+    cashedOutAt = auto;
+  } else if (stillRunning) {
+    if (!manual) throw gameError(409, 'Finish your current crash round first');
+    const effectiveTarget = Math.min(Math.max(1.01, target ?? serverMult), serverMult * CRASH_GRACE);
+    if (effectiveTarget <= round.crashPoint) cashedOutAt = effectiveTarget;
+  }
+  await settleCrash(round, user, cashedOutAt, new Date(), session);
+}
+
+function crashResult(round, user) {
+  return {
+    game: 'crash',
+    sessionId: round.id,
+    won: round.status === 'cashed_out',
+    bet: round.betAmount,
+    crashPoint: round.crashPoint,
+    cashedOutAt: round.cashedOutAt,
+    payout: round.payout,
+    tax: round.tax,
+    balance: user.balance,
+    winStreak: user.winStreak,
+  };
+}
+
+function sendCrashError(res, error) {
+  if (!error.status) console.error('Crash error:', error);
+  return res.status(error.status || 500).json({ message: error.status ? error.message : 'Crash failed' });
+}
+
+exports.startCrash = async (req, res) => {
+  const bet = parseBet(req.body?.betAmount);
+  const rawTarget = req.body?.autoCashout;
+  const autoCashout = rawTarget == null ? null : Number(rawTarget);
+  if (!bet || (autoCashout !== null && (!Number.isFinite(autoCashout) || autoCashout < 1.05 || autoCashout > 50))) {
+    return res.status(400).json({ message: 'Invalid crash bet or auto-cashout target' });
+  }
+
+  try {
+    const { result, previousWin } = await mongoose.connection.transaction(async (session) => {
+      const now = new Date();
+      const previous = await CrashSession.findOne({ user: req.user.id, status: 'active' }).session(session);
+      let previousWin = null;
+      if (previous) {
+        const user = await User.findById(req.user.id).session(session);
+        if (!user) throw gameError(404, 'User not found');
+        await reconcileLiveCrash(previous, user, now, session);
+        if (previous.status === 'cashed_out') previousWin = { round: previous, user };
+      }
+
+      // Every successful start writes the user in this transaction. A concurrent start
+      // retries with a fresh snapshot and sees the newly created active round.
+      const user = await debitUserForBet(req.user.id, bet, session);
+      if (!user) return { result: null, previousWin };
+      user.casinoPlays += 1;
+      await user.save({ session });
+
+      const round = new CrashSession({
+        user: user._id,
+        betAmount: bet,
+        crashPoint: generateCrashPoint(),
+        autoCashout,
+      });
+      await round.save({ session });
+      return {
+        previousWin,
+        result: {
+          sessionId: round.id,
+          bet,
+          autoCashout,
+          startedAt: round.startedAt,
+          curveRate: CRASH_CURVE_RATE,
+          balance: user.balance,
+          winStreak: user.winStreak,
+        },
+      };
     });
-  } catch (err) {
-    console.error('Blackjack stand error:', err);
-    res.status(500).json({ message: 'Failed to stand' });
+
+    if (previousWin) {
+      const { round, user } = previousWin;
+      await recordBigWin(user, 'Crash win', round.payout, round.cashedOutAt, 2.5);
+    }
+    if (!result) return res.status(400).json({ message: 'Insufficient funds' });
+    return res.json(result);
+  } catch (error) {
+    return sendCrashError(res, error);
+  }
+};
+
+exports.cashOutCrash = async (req, res) => {
+  const requestedAt = new Date();
+  const { sessionId, clientMultiplier, multiplier } = req.body || {};
+  const rawTarget = clientMultiplier ?? multiplier;
+  const target = rawTarget == null ? null : Number(rawTarget);
+  if (!mongoose.isObjectIdOrHexString(sessionId) || (target !== null && !Number.isFinite(target))) {
+    return res.status(400).json({ message: 'Invalid crash session or cashout multiplier' });
+  }
+
+  try {
+    const { result, user, settled } = await mongoose.connection.transaction(async (session) => {
+      const round = await CrashSession.findOne({ _id: sessionId, user: req.user.id }).session(session);
+      if (!round) throw gameError(404, 'Crash session not found');
+      const user = await User.findById(req.user.id).session(session);
+      if (!user) throw gameError(404, 'User not found');
+
+      if (round.status !== 'active') return { result: crashResult(round, user), user, settled: false };
+
+      await reconcileLiveCrash(round, user, requestedAt, session, { manual: true, target });
+      return { result: crashResult(round, user), user, settled: true };
+    });
+
+    if (settled && result.won) {
+      await recordBigWin(user, 'Crash win', result.payout, result.cashedOutAt, 2.5);
+    }
+    return res.json(result);
+  } catch (error) {
+    return sendCrashError(res, error);
+  }
+};
+
+exports.getCrashHistory = async (_req, res) => {
+  try {
+    const rounds = await CrashSession.find({ status: { $in: ['cashed_out', 'busted'] } })
+      .sort({ settledAt: -1 })
+      .limit(16)
+      .select('crashPoint status cashedOutAt settledAt -_id')
+      .lean();
+    return res.json(rounds.map(({ status, ...round }) => ({ ...round, won: status === 'cashed_out' })));
+  } catch (error) {
+    return sendCrashError(res, error);
   }
 };
 
@@ -1688,313 +1442,445 @@ exports.playCrash = async (req, res) => {
       return res.status(400).json({ message: 'Invalid crash bet or cashout target' });
     }
 
-    const user = await debitUserForBet(req.user.id, bet, true);
-    if (!user) {
-      return res.status(400).json({ message: 'Insufficient funds' });
-    }
-
-    user.casinoPlays = (user.casinoPlays || 0) + 1;
-
-    const roll = Math.max(0.000001, Math.random());
-    const crashPoint = Math.max(1, Math.min(50, Math.floor((0.97 / roll) * 100) / 100));
-    const won = cashout <= crashPoint;
-    let payout = 0;
-    let tax = 0;
-
-    if (won) {
-      const gross = Math.floor(bet * cashout * rewardMultiplier(user));
-      const taxed = taxedPayout(gross);
-      payout = taxed.payout;
-      tax = taxed.tax;
-      user.balance += payout;
-      user.casinoWins = (user.casinoWins || 0) + 1;
-      user.gamblingWon = (user.gamblingWon || 0) + Math.max(0, payout - bet);
-      await consumeOneShot(user, ['reward-multiplier']);
-    } else {
-      user.gamblingLost = (user.gamblingLost || 0) + bet;
-    }
-
-    await user.save();
-    res.json({
-      game: 'crash',
-      won,
-      bet,
-      cashoutMultiplier: cashout,
-      crashPoint,
-      payout,
-      tax,
-      balance: user.balance,
+    const { result, user } = await mongoose.connection.transaction(async (session) => {
+      const user = await debitUserForBet(req.user.id, bet, session);
+      if (!user) throw gameError(400, 'Insufficient funds');
+      user.casinoPlays += 1;
+      const crashPoint = generateCrashPoint();
+      const round = new CrashSession({ user: user._id, betAmount: bet, crashPoint, autoCashout: cashout });
+      await settleCrash(round, user, cashout <= crashPoint ? cashout : null, new Date(), session);
+      return { result: crashResult(round, user), user };
     });
-  } catch (err) {
-    console.error('Crash error:', err);
-    res.status(500).json({ message: 'Crash failed' });
+
+    if (result.won) await recordBigWin(user, 'Crash win', result.payout, cashout, 2.5);
+    return res.json({ ...result, cashoutMultiplier: cashout });
+  } catch (error) {
+    return sendCrashError(res, error);
+  }
+};
+
+exports.crashMultiplierAt = crashMultiplierAt;
+exports.countReadySpinners = countReadySpinners;
+
+function roundToCents(amount) {
+  return Math.round(amount * 100) / 100;
+}
+
+exports.playPlinko = async (req, res) => {
+  const { betAmount, risk, rows } = req.body || {};
+  const bet = parseBet(betAmount);
+  const table = [8, 12, 16].includes(rows) && ['low', 'medium', 'high'].includes(risk)
+    ? PLINKO_MULTIPLIERS[rows][risk]
+    : null;
+  if (!bet || !table) return res.status(400).json({ message: 'Invalid Plinko bet, risk, or rows' });
+
+  const path = Array.from({ length: rows }, () => crypto.randomInt(2));
+  const bucket = path.reduce((sum, direction) => sum + direction, 0);
+  const multiplier = table[Math.min(bucket, rows - bucket)];
+  const gross = roundToCents(bet * multiplier);
+  const tax = roundToCents(gross * HOUSE_TAX_RATE);
+  const payout = roundToCents(gross - tax);
+  const won = payout > bet;
+
+  try {
+    const user = await mongoose.connection.transaction(async (session) => {
+      const player = await debitUserForBet(req.user.id, bet, session);
+      if (!player) throw gameError(400, 'Insufficient funds');
+      player.balance += payout;
+      player.casinoPlays += 1;
+      player.recordGameOutcome(won);
+      if (won) {
+        player.casinoWins += 1;
+        player.gamblingWon += payout - bet;
+      } else {
+        player.gamblingLost += bet - payout;
+      }
+      await player.save({ session });
+      return player;
+    });
+
+    if (won && multiplier >= 5) await recordBigWin(user, 'Plinko win', payout, multiplier, 5);
+    return res.json({
+      game: 'plinko', risk, rows, path, bucket, multiplier, bet, payout, tax, won,
+      balance: user.balance, winStreak: user.winStreak,
+    });
+  } catch (error) {
+    return sendWagerError(res, error, 'Plinko failed');
+  }
+};
+
+function towerMultiplier(cols, row) {
+  return row === 0 ? 1 : roundToCents(0.97 * (cols / (cols - 1)) ** row);
+}
+
+function towerState(round) {
+  const { currentRow, difficulty, bet } = round;
+  const cols = TOWER_COLS[difficulty];
+  const currentMultiplier = towerMultiplier(cols, currentRow);
+  const nextMultiplier = round.ended || currentRow === TOWER_ROWS
+    ? null
+    : towerMultiplier(cols, currentRow + 1);
+  return {
+    sessionId: round.id, difficulty, cols, totalRows: TOWER_ROWS, currentRow, bet,
+    currentMultiplier, nextMultiplier,
+    potentialReward: roundToCents(bet * currentMultiplier),
+    nextPotentialReward: nextMultiplier === null ? 0 : roundToCents(bet * nextMultiplier),
+  };
+}
+
+function endTower(round) {
+  round.ended = true;
+  round.endedAt = new Date();
+}
+
+async function creditTower(user, round, session) {
+  const multiplier = towerMultiplier(TOWER_COLS[round.difficulty], round.currentRow);
+  const reward = roundToCents(round.bet * multiplier);
+  user.balance += reward;
+  user.casinoWins += 1;
+  user.gamblingWon += reward - round.bet;
+  user.recordGameOutcome(true);
+  await user.save({ session });
+  return { reward, multiplier };
+}
+
+exports.getActiveTower = async (req, res) => {
+  try {
+    const round = await TowerSession.findOne({ user: req.user.id, ended: false });
+    if (!round) return res.json({ active: false });
+    return res.json({
+      active: true,
+      ...towerState(round),
+      revealedRows: round.picks.map((col, row) => ({ row, col, traps: round.traps[row] })),
+    });
+  } catch (error) {
+    return sendWagerError(res, error, 'Could not load Tower round');
+  }
+};
+
+exports.startTower = async (req, res) => {
+  const { betAmount, difficulty } = req.body || {};
+  const bet = parseBet(betAmount);
+  if (!bet || !['easy', 'medium', 'hard'].includes(difficulty)) {
+    return res.status(400).json({ message: 'Invalid Tower bet or difficulty' });
+  }
+
+  try {
+    const result = await mongoose.connection.transaction(async (session) => {
+      const user = await User.findById(req.user.id).session(session);
+      if (!user) throw gameError(404, 'User not found');
+      const previous = await TowerSession.findOne({ user: user._id, ended: false }).session(session);
+      const refund = previous?.currentRow === 0 ? previous.bet : 0;
+      if (user.balance + refund < bet) throw gameError(400, 'Insufficient funds');
+      if (previous) {
+        endTower(previous);
+        if (previous.currentRow > 0) {
+          user.gamblingLost += previous.bet;
+          user.recordGameOutcome(false);
+        }
+        await previous.save({ session });
+      }
+      const round = new TowerSession({
+        user: user._id, difficulty, bet,
+        traps: Array.from({ length: TOWER_ROWS }, () => [crypto.randomInt(TOWER_COLS[difficulty])]),
+      });
+      // Every successful start writes the same user's balance and play count.
+      user.balance += refund - bet;
+      user.casinoPlays += 1;
+      await user.save({ session });
+      await round.save({ session });
+      return { ...towerState(round), balance: user.balance, winStreak: user.winStreak };
+    });
+    return res.json(result);
+  } catch (error) {
+    return sendWagerError(res, error, 'Could not start Tower round');
+  }
+};
+
+exports.stepTower = async (req, res) => {
+  const { sessionId, col, row: expectedRow } = req.body || {};
+  if (!mongoose.isObjectIdOrHexString(sessionId) || !Number.isInteger(col) ||
+      (expectedRow !== undefined && (!Number.isInteger(expectedRow) || expectedRow < 0 || expectedRow >= TOWER_ROWS))) {
+    return res.status(400).json({ message: 'Invalid Tower session, row, or column' });
+  }
+
+  try {
+    let requestedRow = expectedRow;
+    const { result, user, bet } = await mongoose.connection.transaction(async (session) => {
+      const round = await TowerSession.findOne({ _id: sessionId, user: req.user.id }).session(session);
+      if (!round) throw gameError(404, 'Tower session not found');
+      if (round.ended || round.currentRow >= TOWER_ROWS) throw gameError(409, 'Tower round already ended');
+      const row = round.currentRow;
+      requestedRow ??= row;
+      if (requestedRow !== row) throw gameError(409, 'The Tower row has already changed');
+      if (col < 0 || col >= TOWER_COLS[round.difficulty]) throw gameError(400, 'Column is outside the board');
+      const user = await User.findById(req.user.id).session(session);
+      if (!user) throw gameError(404, 'User not found');
+
+      const traps = round.traps[row];
+      const exploded = traps.includes(col);
+      let payout = 0;
+      if (exploded) {
+        endTower(round);
+        user.recordGameOutcome(false);
+        user.gamblingLost += round.bet;
+        await user.save({ session });
+      } else {
+        round.picks.push(col);
+        round.currentRow += 1;
+        if (round.currentRow === TOWER_ROWS) {
+          endTower(round);
+          payout = (await creditTower(user, round, session)).reward;
+        }
+      }
+      await round.save({ session });
+      const result = {
+        ...towerState(round),
+        exploded, row, col, traps, autoCashedOut: payout > 0, payout, balance: user.balance,
+        winStreak: user.winStreak,
+        ...(round.ended ? { allTraps: round.traps } : {}),
+      };
+      if (exploded) result.potentialReward = 0;
+      return { result, user, bet: round.bet };
+    });
+    if (result.autoCashedOut) await recordBigWin(user, 'Dragon Tower win', result.payout, result.payout / bet);
+    return res.json(result);
+  } catch (error) {
+    return sendWagerError(res, error, 'Could not step on Tower');
+  }
+};
+
+exports.cashOutTower = async (req, res) => {
+  const { sessionId } = req.body || {};
+  if (!mongoose.isObjectIdOrHexString(sessionId)) {
+    return res.status(400).json({ message: 'Invalid Tower session' });
+  }
+
+  try {
+    const { result, user } = await mongoose.connection.transaction(async (session) => {
+      const round = await TowerSession.findOneAndUpdate(
+        { _id: sessionId, user: req.user.id, ended: false, currentRow: { $gt: 0 } },
+        { $set: { ended: true, endedAt: new Date() } },
+        { returnDocument: 'after', session }
+      );
+      if (!round) throw gameError(409, 'Tower round already ended or has no safe steps');
+      const user = await User.findById(req.user.id).session(session);
+      if (!user) throw gameError(404, 'User not found');
+      const payout = await creditTower(user, round, session);
+      return { result: { ...payout, allTraps: round.traps, balance: user.balance, winStreak: user.winStreak }, user };
+    });
+    await recordBigWin(user, 'Dragon Tower win', result.reward, result.multiplier);
+    return res.json(result);
+  } catch (error) {
+    return sendWagerError(res, error, 'Could not cash out Tower round');
   }
 };
 
 exports.playHigherLower = async (req, res) => {
   try {
-    const bet = parseBet(req.body.betAmount);
-    const guess = String(req.body.guess || '').toLowerCase();
+    const bet = parseBet(req.body?.betAmount);
+    const guess = String(req.body?.guess || '').toLowerCase();
     if (!bet || !['higher', 'lower'].includes(guess)) {
       return res.status(400).json({ message: 'Invalid higher/lower bet' });
     }
 
-    const user = await debitUserForBet(req.user.id, bet, true);
-    if (!user) return res.status(400).json({ message: 'Insufficient funds' });
+    return res.json(await playWager(req.user.id, bet, 'Higher/Lower win', async (user, session) => {
+      const current = Math.floor(Math.random() * 13) + 1;
+      let next = Math.floor(Math.random() * 13) + 1;
+      while (next === current) next = Math.floor(Math.random() * 13) + 1;
 
-    user.casinoPlays = (user.casinoPlays || 0) + 1;
-    const current = Math.floor(Math.random() * 13) + 1;
-    let next = Math.floor(Math.random() * 13) + 1;
-    while (next === current) next = Math.floor(Math.random() * 13) + 1;
-
-    const won = guess === 'higher' ? next > current : next < current;
-    let payout = 0;
-    let tax = 0;
-    if (won) {
-      const edge = Math.abs(next - current);
-      const gross = Math.floor(bet * (1.75 + edge * 0.04) * rewardMultiplier(user));
-      const taxed = taxedPayout(gross);
-      payout = taxed.payout;
-      tax = taxed.tax;
-      user.balance += payout;
-      user.casinoWins = (user.casinoWins || 0) + 1;
-      user.gamblingWon = (user.gamblingWon || 0) + Math.max(0, payout - bet);
-      await consumeOneShot(user, ['reward-multiplier']);
-    } else {
-      user.gamblingLost = (user.gamblingLost || 0) + bet;
-    }
-
-    await user.save();
-    res.json({
-      game: 'higher-lower',
-      current,
-      next,
-      guess,
-      won,
-      payout,
-      tax,
-      balance: user.balance,
-    });
-  } catch (err) {
-    console.error('Higher/lower error:', err);
-    res.status(500).json({ message: 'Higher/lower failed' });
+      const won = guess === 'higher' ? next > current : next < current;
+      const multiplier = 1.75 + Math.abs(next - current) * 0.04;
+      const payout = await resolveTaxedWager(user, won, bet * multiplier, session);
+      return { game: 'higher-lower', current, next, guess, won, ...payout };
+    }));
+  } catch (error) {
+    return sendWagerError(res, error, 'Higher/lower failed');
   }
 };
 
 exports.playDiceDuel = async (req, res) => {
   try {
-    const bet = parseBet(req.body.betAmount);
-    const target = Number(req.body.target);
+    const bet = parseBet(req.body?.betAmount);
+    const target = Number(req.body?.target);
     if (!bet || !Number.isInteger(target) || target < 2 || target > 12) {
       return res.status(400).json({ message: 'Pick a dice target from 2 to 12' });
     }
 
-    const user = await debitUserForBet(req.user.id, bet, true);
-    if (!user) return res.status(400).json({ message: 'Insufficient funds' });
-
-    user.casinoPlays = (user.casinoPlays || 0) + 1;
-    const dice = [Math.floor(Math.random() * 6) + 1, Math.floor(Math.random() * 6) + 1];
-    const sum = dice[0] + dice[1];
-    const ways = { 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6, 8: 5, 9: 4, 10: 3, 11: 2, 12: 1 };
-    const won = sum === target;
-    let payout = 0;
-    let tax = 0;
-
-    if (won) {
-      const fairMultiplier = 36 / ways[target];
-      const gross = Math.floor(bet * fairMultiplier * 0.86 * rewardMultiplier(user));
-      const taxed = taxedPayout(gross);
-      payout = taxed.payout;
-      tax = taxed.tax;
-      user.balance += payout;
-      user.casinoWins = (user.casinoWins || 0) + 1;
-      user.gamblingWon = (user.gamblingWon || 0) + Math.max(0, payout - bet);
-      await consumeOneShot(user, ['reward-multiplier']);
-    } else {
-      user.gamblingLost = (user.gamblingLost || 0) + bet;
-    }
-
-    await user.save();
-    res.json({ game: 'dice-duel', dice, sum, target, won, payout, tax, balance: user.balance });
-  } catch (err) {
-    console.error('Dice duel error:', err);
-    res.status(500).json({ message: 'Dice duel failed' });
+    return res.json(await playWager(req.user.id, bet, 'Dice Duel win', async (user, session) => {
+      const dice = [Math.floor(Math.random() * 6) + 1, Math.floor(Math.random() * 6) + 1];
+      const sum = dice[0] + dice[1];
+      const ways = 6 - Math.abs(7 - target);
+      const won = sum === target;
+      const payout = await resolveTaxedWager(user, won, bet * (36 / ways) * 0.86, session);
+      return { game: 'dice-duel', dice, sum, target, won, ...payout };
+    }));
+  } catch (error) {
+    return sendWagerError(res, error, 'Dice duel failed');
   }
 };
 
 exports.playBotRace = async (req, res) => {
   try {
-    const bet = parseBet(req.body.betAmount);
-    const racer = String(req.body.racer || '').trim();
+    const bet = parseBet(req.body?.betAmount);
+    const racer = String(req.body?.racer || '').trim();
     const racers = ['ByteJackal', 'TurboCrane', 'GlassRook', 'EchoLynx', 'VantaDice', 'NeonLatch'];
     if (!bet || !racers.includes(racer)) {
       return res.status(400).json({ message: 'Invalid race pick' });
     }
 
-    const user = await debitUserForBet(req.user.id, bet, true);
-    if (!user) return res.status(400).json({ message: 'Insufficient funds' });
+    return res.json(await playWager(req.user.id, bet, 'Bot Race win', async (user, session) => {
+      const results = racers
+        .map((name, index) => ({
+          name,
+          speed: Math.round(60 + Math.random() * 30 + (index % 3) * 3),
+          clutch: Math.round(Math.random() * 20),
+        }))
+        .map((entry) => ({ ...entry, score: entry.speed + entry.clutch + Math.random() * 15 }))
+        .sort((a, b) => b.score - a.score);
 
-    user.casinoPlays = (user.casinoPlays || 0) + 1;
-    const results = racers
-      .map((name, index) => ({
-        name,
-        speed: Math.round(60 + Math.random() * 30 + (index % 3) * 3),
-        clutch: Math.round(Math.random() * 20),
-      }))
-      .map((entry) => ({ ...entry, score: entry.speed + entry.clutch + Math.random() * 15 }))
-      .sort((a, b) => b.score - a.score);
-
-    const winner = results[0].name;
-    const won = winner === racer;
-    let payout = 0;
-    let tax = 0;
-    if (won) {
-      const gross = Math.floor(bet * 4.8 * rewardMultiplier(user));
-      const taxed = taxedPayout(gross);
-      payout = taxed.payout;
-      tax = taxed.tax;
-      user.balance += payout;
-      user.casinoWins = (user.casinoWins || 0) + 1;
-      user.gamblingWon = (user.gamblingWon || 0) + Math.max(0, payout - bet);
-      await consumeOneShot(user, ['reward-multiplier']);
-    } else {
-      user.gamblingLost = (user.gamblingLost || 0) + bet;
-    }
-
-    await user.save();
-    res.json({ game: 'bot-race', racer, winner, results, won, payout, tax, balance: user.balance });
-  } catch (err) {
-    console.error('Bot race error:', err);
-    res.status(500).json({ message: 'Bot race failed' });
+      const winner = results[0].name;
+      const won = winner === racer;
+      const payout = await resolveTaxedWager(user, won, bet * 4.8, session);
+      return { game: 'bot-race', racer, winner, results, won, ...payout };
+    }));
+  } catch (error) {
+    return sendWagerError(res, error, 'Bot race failed');
   }
 };
 
-exports.getDailyArcade = async (req, res) => {
+function puzzleStats(user, progress, dateKey) {
+  const byType = Object.fromEntries(Object.keys(puzzles).map((type) => [type, progress?.byType?.[type] || 0]));
+  return {
+    currentStreak: user.puzzleStreak || 0,
+    bestStreak: user.bestPuzzleStreak || 0,
+    solvedToday: progress?.dateKey === dateKey ? progress.solvedToday : 0,
+    totalSolved: Object.values(byType).reduce((sum, count) => sum + count, 0),
+    byType,
+  };
+}
+
+exports.retiredDailyArcade = (_req, res) =>
+  res.status(410).json({ message: 'Daily Arcade has moved to visual puzzles', next: '/api/games/puzzles/next' });
+
+exports.getNextPuzzle = async (req, res) => {
+  const { type, difficulty = 'standard' } = req.query || {};
+  if (typeof type !== 'string' || !Object.hasOwn(puzzles, type) || !['standard', 'hard'].includes(difficulty)) {
+    return res.status(400).json({ message: 'Invalid puzzle type or difficulty' });
+  }
   try {
-    const dateKey = todayKey();
-    const seed = `${dateKey}:${req.user.id}`;
-    const games = buildDailyArcade(seed);
-    let prog = await GameProgress.findOne({ user: req.user.id });
-    if (!prog) prog = await GameProgress.create({ user: req.user.id });
-
-    const solvedSet = new Set(
-      (prog.dailyArcadeSolved || [])
-        .filter((entry) => entry.dateKey === dateKey)
-        .map((entry) => entry.gameId)
-    );
-
-    res.json({
-      dateKey,
-      games: games.map((game) => publicDailyArcadeGame(game, solvedSet.has(game.id))),
+    const { prompt } = puzzles[type].generate(difficulty);
+    const reward = PUZZLE_REWARD[difficulty];
+    const progress = await VisualPuzzleSession.Stats.findById(req.user.id);
+    const { currentStreak, bestStreak, solvedToday } = puzzleStats(req.user, progress, getCairoDateKey());
+    const puzzle = await VisualPuzzleSession.create({
+      user: req.user.id, type, difficulty, prompt, baseReward: reward,
     });
-  } catch (err) {
-    console.error('Daily arcade GET error:', err);
-    res.status(500).json({ message: 'Failed to load daily arcade' });
+    res.set('Cache-Control', 'private, no-store');
+    return res.json({
+      puzzleId: puzzle.id, type, difficulty, prompt, reward,
+      streak: { current: currentStreak, best: bestStreak, solvedToday },
+    });
+  } catch (error) {
+    return sendWagerError(res, error, 'Could not generate puzzle');
   }
 };
 
-exports.solveDailyArcade = async (req, res) => {
+exports.solvePuzzle = async (req, res) => {
+  const { puzzleId, solution } = req.body || {};
+  if (!mongoose.isObjectIdOrHexString(puzzleId)) {
+    return res.status(400).json({ message: 'Invalid puzzle ID' });
+  }
   try {
-    const gameId = String(req.body.gameId || '');
-    const answer = req.body.answer;
-    const dateKey = todayKey();
-    const seed = `${dateKey}:${req.user.id}`;
-    const game = buildDailyArcade(seed).find((entry) => entry.id === gameId);
-    if (!game) {
-      return res.status(404).json({ message: 'Daily challenge not found' });
-    }
+    const result = await mongoose.connection.transaction(async (session) => {
+      const now = new Date();
+      const filter = { _id: puzzleId, user: req.user.id, expiresAt: { $gt: now } };
+      const puzzle = await VisualPuzzleSession.findOne(filter).session(session);
+      if (!puzzle) throw gameError(404, 'Puzzle not found or expired');
+      if (puzzle.solved) throw gameError(409, 'Puzzle already solved');
 
-    let normalizedAnswer;
-    if (Array.isArray(answer)) {
-      normalizedAnswer = answer
-        .map((value) => Number(value))
-        .filter((value) => Number.isInteger(value))
-        .sort((a, b) => a - b)
-        .join(',');
-    } else if (['coordinate', 'coordinate-list', 'binary'].includes(game.inputType)) {
-      normalizedAnswer = String(answer || '')
-        .trim()
-        .toLowerCase()
-        .replace(/\s+/g, '');
-    } else {
-      normalizedAnswer = String(answer || '')
-        .trim()
-        .toLowerCase();
-    }
+      const { valid, conflicts } = puzzles[puzzle.type].validate(puzzle.prompt, solution);
+      if (!valid) return { valid, message: 'The board does not satisfy the puzzle rules yet', conflicts };
 
-    const correct = normalizedAnswer === game.answer;
-    if (!correct) {
-      return res.status(400).json({ message: 'That answer is not correct yet', correct: false });
-    }
+      const claim = await VisualPuzzleSession.updateOne(
+        { ...filter, solved: false }, { $set: { solved: true } }, { session }
+      );
+      if (!claim.modifiedCount) throw gameError(409, 'Puzzle already solved');
 
-    const reward = game.reward;
-    const progressUpdate = await GameProgress.updateOne(
-      {
-        user: req.user.id,
-        dailyArcadeSolved: {
-          $not: {
-            $elemMatch: { dateKey, gameId },
-          },
-        },
-      },
-      {
-        $push: {
-          dailyArcadeSolved: {
-            dateKey,
-            gameId,
-            reward,
-            solvedAt: new Date(),
-          },
-        },
-      },
-      { upsert: true }
-    );
+      const user = await User.findById(req.user.id).session(session);
+      if (!user) throw gameError(404, 'User not found');
+      const Stats = VisualPuzzleSession.Stats;
+      const progress = await Stats.findById(req.user.id).session(session) || new Stats({ _id: req.user.id });
+      const dateKey = getCairoDateKey(now);
+      if (progress.dateKey !== dateKey) {
+        progress.dateKey = dateKey;
+        progress.solvedToday = 0;
+      }
+      progress.solvedToday += 1;
+      progress.byType[puzzle.type] += 1;
+      const streak = (user.puzzleStreak || 0) + 1;
+      const streakBonus = 1 + Math.min(streak - 1, 10) * 0.03;
+      const dailyScale = 0.2 + 0.8 / (1 + Math.max(progress.solvedToday - 15, 0) / 15);
+      const reward = Math.round(puzzle.baseReward * streakBonus * dailyScale);
 
-    if (progressUpdate.modifiedCount !== 1 && progressUpdate.upsertedCount !== 1) {
-      return res.status(400).json({ message: 'You already solved that challenge today' });
-    }
-
-    const user = await User.findByIdAndUpdate(
-      req.user.id,
-      { $inc: { balance: reward } },
-      { new: true }
-    );
-
-    res.json({
-      correct: true,
-      gameId,
-      reward,
-      balance: user.balance,
+      user.puzzleStreak = streak;
+      user.bestPuzzleStreak = Math.max(user.bestPuzzleStreak || 0, streak);
+      user.puzzleSolves += 1;
+      user.balance += reward;
+      // This write serializes solves for different puzzle IDs owned by the same user.
+      await user.save({ session });
+      await progress.save({ session });
+      return { valid: true, reward, streak, balance: user.balance };
     });
-  } catch (err) {
-    console.error('Daily arcade solve error:', err);
-    res.status(500).json({ message: 'Failed to solve daily challenge' });
+    return res.json(result);
+  } catch (error) {
+    return sendWagerError(res, error, 'Could not solve puzzle');
   }
 };
+
+exports.getPuzzleStats = async (req, res) => {
+  try {
+    const progress = await VisualPuzzleSession.Stats.findById(req.user.id);
+    return res.json(puzzleStats(req.user, progress, getCairoDateKey()));
+  } catch (error) {
+    return sendWagerError(res, error, 'Could not load puzzle stats');
+  }
+};
+
+function resetPuzzleRushForDay(progress, now, dateKey) {
+  if (progress.puzzleRushResetAt && getCairoDateKey(progress.puzzleRushResetAt) >= dateKey) {
+    return false;
+  }
+  progress.puzzleRushResetAt = now;
+  progress.puzzleRushTotal = 0;
+  progress.puzzleRushSolved = [];
+  return true;
+}
 
 exports.getPuzzleRush = async (req, res) => {
   try {
-    const today = new Date().toISOString().slice(0, 10);
-    let daily = await DailyPuzzle.findOne({ date: today }).lean();
+    const now = new Date();
+    const today = getCairoDateKey(now);
+    const RushBoard = VisualPuzzleSession.RushBoard;
+    let daily = await RushBoard.findById(today).lean();
 
     if (!daily) {
       const puzzles = [generateMatch3(), generateSliding(), generateMemory(), generateNQueens()];
-      daily = await DailyPuzzle.create({ date: today, puzzles });
+      try {
+        daily = await RushBoard.findOneAndUpdate(
+          { _id: today }, { $setOnInsert: { puzzles } }, { upsert: true, returnDocument: 'after' }
+        ).lean();
+      } catch (error) {
+        if (error.code !== 11000) throw error;
+        daily = await RushBoard.findById(today).lean();
+      }
     }
 
-    let prog = await GameProgress.findOne({ user: req.user.id });
-
-    if (!prog) {
-      prog = await GameProgress.create({ user: req.user.id });
-    }
-
-    const now = new Date();
-    if (!prog.puzzleRushResetAt || now - prog.puzzleRushResetAt >= 24 * 3600 * 1000) {
-      prog.puzzleRushResetAt = now;
-      prog.puzzleRushTotal = 0;
-      prog.puzzleRushSolved = [];
-      await prog.save();
-    }
+    const prog = await mongoose.connection.transaction(async (session) => {
+      const progress = await loadOrCreateProgress(req.user.id, session);
+      if (resetPuzzleRushForDay(progress, now, today)) await progress.save({ session });
+      return progress;
+    });
 
     return res.json({
       puzzles: daily.puzzles.map(publicPuzzle),
@@ -2012,37 +1898,16 @@ exports.getPuzzleRush = async (req, res) => {
 exports.playPuzzleRush = async (req, res) => {
   try {
     const { puzzleId, answer } = req.body;
-    const today = new Date().toISOString().slice(0, 10);
+    const now = new Date();
+    const today = getCairoDateKey(now);
 
-    const daily = await DailyPuzzle.findOne({ date: today }).lean();
+    const daily = await VisualPuzzleSession.RushBoard.findById(today).lean();
     if (!daily) {
-      return res.status(500).json({ message: 'Daily puzzles not initialized' });
+      return res.status(404).json({ message: 'Daily puzzles are not available for this Cairo day' });
     }
     const puzzle = daily.puzzles.find((p) => p.id === puzzleId);
     if (!puzzle) {
       return res.status(404).json({ message: 'Puzzle not found' });
-    }
-
-    let prog = await GameProgress.findOne({ user: req.user.id });
-    if (!prog) {
-      prog = await GameProgress.create({
-        user: req.user.id,
-        puzzleRushTotal: 0,
-        puzzleRushSolved: [],
-        puzzleRushResetAt: Date.now(),
-      });
-    }
-
-    const now = Date.now();
-    if (!prog.puzzleRushResetAt || now - prog.puzzleRushResetAt >= 24 * 3600 * 1000) {
-      prog.puzzleRushTotal = 0;
-      prog.puzzleRushSolved = [];
-      prog.puzzleRushResetAt = now;
-      await prog.save();
-    }
-
-    if (prog.puzzleRushSolved.includes(puzzleId)) {
-      return res.status(400).json({ message: 'You already solved that puzzle today' });
     }
 
     let correct = false;
@@ -2116,11 +1981,13 @@ exports.playPuzzleRush = async (req, res) => {
     let userDoc;
     try {
       await session.withTransaction(async () => {
-        const currentProg = await GameProgress.findOne({ user: req.user.id }).session(session);
-        if (!currentProg || currentProg.puzzleRushSolved.includes(puzzleId)) {
-          const error = new Error('You already solved that puzzle today');
-          error.status = 409;
-          throw error;
+        const currentProg = await loadOrCreateProgress(req.user.id, session);
+        if (currentProg.puzzleRushResetAt && getCairoDateKey(currentProg.puzzleRushResetAt) > today) {
+          throw gameError(409, 'The Cairo day has changed. Load today?s puzzles.');
+        }
+        resetPuzzleRushForDay(currentProg, now, today);
+        if (currentProg.puzzleRushSolved.includes(puzzleId)) {
+          throw gameError(409, 'You already solved that puzzle today');
         }
 
         const firstSolveToday = currentProg.puzzleRushSolved.length === 0;
@@ -2143,7 +2010,7 @@ exports.playPuzzleRush = async (req, res) => {
         userDoc = await User.findByIdAndUpdate(
           req.user.id,
           { $inc: { balance: reward, puzzleSolves: 1 } },
-          { new: true, session }
+          { returnDocument: 'after', session }
         );
         updatedProg = currentProg.toObject();
       });

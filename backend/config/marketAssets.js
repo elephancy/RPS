@@ -1,13 +1,4 @@
-const MEMBER_TIERS = {
-  S: ['safwat', 'effat', 'feel', 'sameh'],
-  A: ['yehia', 'tofy', 'zabady', 'ceo', 'curls'],
-  B: ['mohanad', 'hamed', 'aly', 'lepookie', 'nour'],
-  C: ['surreal', 'othman', 'fam'],
-  D: ['mindo', 'freeze', 'yaseen'],
-  E: ['hassan', 'hatem', 'justice'],
-  F: ['zaghloul', 'azab', 'zoair', 'khaled'],
-  Z: ['fancy']
-};
+const { MEMBER_TIERS, memberTickerFor } = require('./memberTiers');
 
 const TIER_PROFILE = {
   S: { basePrice: 520, risk: 0.26, dividendYield: 0.028, volatility: 0.05 },
@@ -20,23 +11,13 @@ const TIER_PROFILE = {
   Z: { basePrice: 65, risk: 0.98, dividendYield: 0.004, volatility: 0.3 }
 };
 
-function symbolFor(name) {
-  return name
-    .replace(/[^a-z0-9]+/gi, ' ')
-    .trim()
-    .split(/\s+/)
-    .map(part => part[0])
-    .join('')
-    .toUpperCase()
-    .slice(0, 4);
-}
-
 const rpsMemberAssets = Object.entries(MEMBER_TIERS).flatMap(([tier, names]) =>
   names.map((name, index) => {
     const profile = TIER_PROFILE[tier];
     const variance = index * 7;
+    const memberSlug = name.toLowerCase();
     return {
-      symbol: `RPS-${symbolFor(name)}`,
+      symbol: memberTickerFor(memberSlug),
       name,
       category: 'rps-member',
       description: `${tier}-tier member stock. Performance changes with game results and market flow.`,
@@ -44,7 +25,9 @@ const rpsMemberAssets = Object.entries(MEMBER_TIERS).flatMap(([tier, names]) =>
       basePrice: profile.basePrice + variance,
       dividendYield: Number(Math.max(0.001, profile.dividendYield - index * 0.001).toFixed(3)),
       volatility: Number((profile.volatility + index * 0.006).toFixed(3)),
-      linkedTo: name
+      linkedTo: memberSlug,
+      memberSlug,
+      tier
     };
   })
 );
@@ -90,24 +73,26 @@ const stockAssets = EXTERNAL_STOCKS.map(([symbol, name, basePrice, risk, dividen
   externalSymbol: symbol
 }));
 
-const optionAssets = EXTERNAL_STOCKS.flatMap(([symbol, name, basePrice, risk]) => {
-  const strikes = [0.9, 0.97, 1.03, 1.1];
-  return strikes.flatMap(multiplier => {
-    const strike = Math.round(basePrice * multiplier);
-    return ['CALL', 'PUT'].map(type => ({
-      symbol: `${symbol}-${type}-${strike}`,
-      name: `${name} ${strike} ${type.toLowerCase()}`,
-      category: 'option',
-      description: `${type.toLowerCase()} option exposure on ${symbol}. Higher leverage, higher risk, game-currency only.`,
-      risk: Number(Math.min(0.99, risk + 0.28 + Math.abs(1 - multiplier) * 0.8).toFixed(2)),
-      basePrice: Math.max(12, Math.round(basePrice * (0.07 + Math.abs(1 - multiplier) * 0.25))),
-      dividendYield: 0,
-      volatility: Number(Math.min(0.45, 0.18 + risk * 0.2).toFixed(3)),
-      externalProvider: 'alphavantage',
-      externalSymbol: symbol
-    }));
+const OPTION_UNDERLYINGS = new Set(['AAPL', 'NVDA', 'TSLA', 'MSFT', 'META', 'AMD', 'COIN', 'SPY']);
+const optionAssets = EXTERNAL_STOCKS
+  .filter(([symbol]) => OPTION_UNDERLYINGS.has(symbol))
+  .flatMap(([symbol, name, basePrice, risk]) => {
+    return [0.95, 1.05].flatMap(multiplier => {
+      const strike = Math.round(basePrice * multiplier);
+      return ['CALL', 'PUT'].map(type => ({
+        symbol: `${symbol}-${type}-${strike}`,
+        name: `${name} ${strike} ${type.toLowerCase()}`,
+        category: 'option',
+        description: `${type.toLowerCase()} option exposure on ${symbol}. Higher leverage, higher risk, game-currency only.`,
+        risk: Number(Math.min(0.99, risk + 0.28 + Math.abs(1 - multiplier) * 0.8).toFixed(2)),
+        basePrice: Math.max(12, Math.round(basePrice * (0.07 + Math.abs(1 - multiplier) * 0.25))),
+        dividendYield: 0,
+        volatility: Number(Math.min(0.45, 0.18 + risk * 0.2).toFixed(3)),
+        externalProvider: 'alphavantage',
+        externalSymbol: symbol
+      }));
+    });
   });
-});
 
 const cryptoAssets = [
   {

@@ -20,6 +20,10 @@ const TIER_META = {
   Z: { rarity: 'anomaly', weight: 1, power: 99, dividendBoost: 0.04 }
 };
 
+function memberTickerFor(name) {
+  return `RPS-${name.trim().slice(0, 4).toUpperCase()}`;
+}
+
 function memberCards() {
   return Object.entries(MEMBER_TIERS).flatMap(([tier, names]) =>
     names.map((name, index) => {
@@ -27,6 +31,8 @@ function memberCards() {
       return {
         key: `${tier}-${name}`,
         name,
+        memberSlug: name.toLowerCase(),
+        symbol: memberTickerFor(name),
         tier,
         rarity: meta.rarity,
         basePower: meta.power + index,
@@ -41,5 +47,6 @@ function memberCards() {
 module.exports = {
   MEMBER_TIERS,
   TIER_META,
+  memberTickerFor,
   memberCards
 };

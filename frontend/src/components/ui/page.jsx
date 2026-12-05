@@ -2,9 +2,9 @@ import { motion } from 'framer-motion';
 
 export function PageFrame({ children, className = '' }) {
   return (
-    <main className={`min-h-screen px-4 pb-24 pt-24 text-white sm:px-6 md:pb-16 ${className}`}>
+    <div className={`min-h-screen px-4 pb-24 pt-24 text-white sm:px-6 md:pb-16 ${className}`}>
       <div className="mx-auto max-w-7xl">{children}</div>
-    </main>
+    </div>
   );
 }
 

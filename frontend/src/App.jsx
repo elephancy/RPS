@@ -1,5 +1,5 @@
 import { Suspense, lazy } from 'react';
-import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import ProtectedRoute from './components/ProtectedRoute';
 
 import Navbar from './components/Navbar';
@@ -8,7 +8,7 @@ import PageShell from './components/PageShell';
 import CookieConsent from './components/CookieConsent';
 import RouteMetadata from './components/RouteMetadata';
 
-import { AuthProvider } from './context/AuthContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import { Toaster } from 'react-hot-toast';
 import { LoadingState } from './components/ui/page';
 
@@ -35,19 +35,28 @@ const Service = lazy(() => import('./pages/features/Service'));
 const EconomyHub = lazy(() => import('./pages/features/EconomyHub'));
 const Market = lazy(() => import('./pages/market/Market'));
 const Games = lazy(() => import('./pages/games/Games'));
-const AdvancedArcade = lazy(() => import('./pages/games/AdvancedArcade'));
 const Spinner = lazy(() => import('./pages/games/Spinner'));
 const Minefield = lazy(() => import('./pages/games/Minefield'));
 const Casino = lazy(() => import('./pages/games/Casino'));
-const ClickFrenzy = lazy(() => import('./pages/games/ClickFrenzy'));
 const RPS = lazy(() => import('./pages/games/RPS'));
 const PuzzleRush = lazy(() => import('./pages/games/PuzzleRush'));
-const SanctuaryPage = lazy(() => import('./pages/virtual-pet/SanctuaryPage'));
-const GachaPage = lazy(() => import('./pages/virtual-pet/GachaPage'));
-const PetShop = lazy(() => import('./pages/virtual-pet/PetShop'));
-const BreedingPage = lazy(() => import('./pages/virtual-pet/BreedingPage'));
 const NotFound = lazy(() => import('./pages/core/NotFound'));
 const BetRequest = lazy(() => import('./pages/bets/BetRequest'));
+
+const onboardingExemptPaths = new Set([
+  '/onboarding', '/login', '/register', '/verify-email', '/forgot-password',
+  '/reset-password', '/rules', '/privacy', '/cookies',
+]);
+
+function AccountShell() {
+  const { user } = useAuth();
+  const { pathname } = useLocation();
+  const path = pathname.toLowerCase().replace(/\/+$/, '') || '/';
+  if (user?.onboardingCompleted === false && !onboardingExemptPaths.has(path)) {
+    return <Navigate to="/onboarding" replace />;
+  }
+  return <PageShell />;
+}
 
 function App() {
   return (
@@ -85,7 +94,7 @@ function App() {
             <Navbar />
             <Suspense fallback={<LoadingState label="Loading page" />}>
               <Routes>
-                <Route element={<PageShell />}>
+                <Route element={<AccountShell />}>
                   <Route path="/" element={<Home />} />
                   <Route path="/rules" element={<Rules />} />
                   <Route path="/login" element={<AuthForm isLogin={true} />} />
@@ -109,20 +118,15 @@ function App() {
                   <Route path="/services" element={<ProtectedRoute><Service /></ProtectedRoute>} />
                   <Route path="/economy" element={<ProtectedRoute><EconomyHub /></ProtectedRoute>} />
                   <Route path="/market" element={<ProtectedRoute><Market /></ProtectedRoute>} />
-                  <Route path="/investments" element={<ProtectedRoute><Market /></ProtectedRoute>} />
+                  <Route path="/investments" element={<Navigate to="/market" replace />} />
                   <Route path="/requests/bets" element={<ProtectedRoute><BetRequest /></ProtectedRoute>} />
                   <Route path="/games" element={<ProtectedRoute><Games /></ProtectedRoute>} />
-                  <Route path="/games/advanced-arcade" element={<ProtectedRoute><AdvancedArcade /></ProtectedRoute>} />
+                  <Route path="/games/advanced-arcade" element={<Navigate to="/games/casino?game=crash" replace />} />
                   <Route path="/games/spinner" element={<ProtectedRoute><Spinner /></ProtectedRoute>} />
                   <Route path="/games/minefield" element={<ProtectedRoute><Minefield /></ProtectedRoute>} />
                   <Route path="/games/casino" element={<ProtectedRoute><Casino /></ProtectedRoute>} />
-                  <Route path="/games/click-frenzy" element={<ProtectedRoute><ClickFrenzy /></ProtectedRoute>} />
                   <Route path="/games/rps" element={<ProtectedRoute><RPS /></ProtectedRoute>} />
                   <Route path="/games/puzzle-rush" element={<ProtectedRoute><PuzzleRush /></ProtectedRoute>} />
-                  <Route path="/games/virtual-pet" element={<ProtectedRoute><SanctuaryPage /></ProtectedRoute>} />
-                  <Route path="/games/virtual-pet/gacha" element={<ProtectedRoute><GachaPage /></ProtectedRoute>} />
-                  <Route path="/games/virtual-pet/shop" element={<ProtectedRoute><PetShop /></ProtectedRoute>} />
-                  <Route path="/games/virtual-pet/breeding" element={<ProtectedRoute><BreedingPage /></ProtectedRoute>} />
                   <Route path="*" element={<NotFound />} />
                 </Route>
               </Routes>

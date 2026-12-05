@@ -1,5 +1,7 @@
 const mongoose = require('mongoose');
 
+const UserHistory = require('./UserHistory');
+
 const { Schema } = mongoose;
 
 const ROLES = ['user', 'admin', 'game-master', 'global-admin'];
@@ -7,21 +9,16 @@ const USER_STATUSES = ['active', 'inactive', 'banned'];
 const MARKET_CATEGORIES = ['stock', 'crypto', 'option', 'rps-member'];
 const GAME_KEYS = [
   'casino',
+  'crash',
   'spinner',
   'minefield',
-  'mystery-box',
-  'gacha',
-  'click-frenzy',
   'rps',
-  'idle-ngu',
   'market',
   'puzzle-rush',
   'daily-arcade',
-  'merge-lab',
-  'virtual-pet',
-  'critters',
-  'factory-tycoon',
-  'quiz-duel',
+  'plinko',
+  'tower',
+  'puzzles',
 ];
 
 const nonNegativeNumber = { type: Number, default: 0, min: 0 };
@@ -72,9 +69,11 @@ const parlaySchema = new Schema(
       {
         betId: { type: Schema.Types.ObjectId, ref: 'Bet' },
         choice: String,
+        odds: Number,
       },
     ],
     amount: { type: Number, min: 0 },
+    historyId: { type: Schema.Types.ObjectId, ref: 'UserHistory' },
     totalOdds: { type: Number, min: 0 },
     placedAt: { type: Date, default: Date.now },
     won: { type: Boolean, default: null },
@@ -87,17 +86,6 @@ const badgeSchema = new Schema(
     name: { type: String, required: true },
     description: { type: String, default: '' },
     earnedAt: { type: Date, default: Date.now },
-  },
-  { _id: false }
-);
-
-const transactionSchema = new Schema(
-  {
-    type: { type: String, enum: ['send', 'receive', 'trade'], required: true },
-    amount: { type: Number, min: 0 },
-    from: { type: Schema.Types.ObjectId, ref: 'User' },
-    to: { type: Schema.Types.ObjectId, ref: 'User' },
-    timestamp: { type: Date, default: Date.now },
   },
   { _id: false }
 );
@@ -124,10 +112,6 @@ const gameStateSchema = new Schema(
         enum: GAME_KEYS,
       },
     ],
-    lastSpinDate: { type: Date },
-    nguLevel: { type: Number, default: 1, min: 1 },
-    nguRate: { type: Number, default: 1, min: 0 },
-    lastClickFrenzy: { type: Date },
   },
   { _id: false }
 );
@@ -159,9 +143,14 @@ const userSchema = new Schema(
     botProfile: { type: botProfileSchema, default: () => ({}) },
 
     balance: { type: Number, default: 0, min: 0 },
-    profileImage: { type: String, default: '/assets/avatars/default-avatar.png' },
-    publicProfileCreated: { type: Boolean, default: false },
-    starterCritterAdoptedAt: { type: Date, default: null },
+    winStreak: { type: Number, default: 0, min: 0 },
+    bestWinStreak: { type: Number, default: 0, min: 0 },
+    lastBailoutAt: { type: Date, default: null },
+    profileImage: { type: String, default: '/assets/avatars/default-avatar.ico' },
+    onboardingCompleted: { type: Boolean, default: false },
+    starterPackClaimed: { type: Boolean, default: false },
+    puzzleStreak: nonNegativeNumber,
+    bestPuzzleStreak: nonNegativeNumber,
 
     emailVerified: { type: Boolean, default: false, index: true },
     emailVerificationCode: { type: String, default: null, select: false },
@@ -194,7 +183,6 @@ const userSchema = new Schema(
     minefieldPlays: nonNegativeNumber,
     minefieldWins: nonNegativeNumber,
     puzzleSolves: nonNegativeNumber,
-    clickFrenzyClicks: nonNegativeNumber,
     casinoPlays: nonNegativeNumber,
     casinoWins: nonNegativeNumber,
     rpsPlays: nonNegativeNumber,
@@ -206,7 +194,6 @@ const userSchema = new Schema(
 
     achievements: { type: [{ type: Schema.Types.ObjectId, ref: 'Achievement' }], default: [] },
     badges: { type: [badgeSchema], default: [] },
-    transactionHistory: { type: [transactionSchema], default: [] },
     portfolio: { type: [portfolioPositionSchema], default: [] },
     games: { type: gameStateSchema, default: () => ({}) },
     rpsHistory: { type: [rpsHistorySchema], default: [] },
@@ -215,8 +202,29 @@ const userSchema = new Schema(
 );
 
 userSchema.index({ balance: -1 });
+userSchema.index({ isBot: 1, balance: -1, _id: 1 });
+userSchema.index({ isBot: 1, betsWon: -1, _id: 1 });
 userSchema.index({ 'portfolio.symbol': 1 });
 userSchema.index({ updatedAt: -1 });
 userSchema.index({ 'botProfile.lastSimulatedAt': 1 });
+
+// The game and bot settlement paths append one or more rounds before saving the user.
+userSchema.pre('save', async function () {
+  if (!this.isModified('rpsHistory')) return;
+  const pushed = this.$getChanges().$push?.rpsHistory?.$each;
+  if (!pushed?.length) return;
+
+  const session = this.$session();
+  await UserHistory.create(pushed.map(entry => ({
+    user: this._id, kind: 'rps', payload: entry, createdAt: entry.playedAt,
+  })), { session, ordered: true });
+  this.rpsHistory = this.rpsHistory.slice(-25);
+});
+
+userSchema.methods.recordGameOutcome = function (won) {
+  this.winStreak = won ? (this.winStreak || 0) + 1 : 0;
+  this.markModified('winStreak');
+  this.bestWinStreak = Math.max(this.bestWinStreak || 0, this.winStreak);
+};
 
 module.exports = mongoose.model('User', userSchema);
