@@ -33,4 +33,6 @@ const logSchema = new mongoose.Schema({
   },
 });
 
+logSchema.index({ timestamp: -1 }, { expireAfterSeconds: 90 * 24 * 60 * 60 });
+
 module.exports = mongoose.model("Log", logSchema);

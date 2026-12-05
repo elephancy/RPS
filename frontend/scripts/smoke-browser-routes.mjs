@@ -32,8 +32,9 @@ try {
     if (match && !match.public) {
       assert.equal(new URL(page.url()).pathname, '/login', path);
       const from = await page.evaluate(() => history.state.usr.from);
-      assert.equal(from.pathname, url.pathname, path);
-      assert.equal(from.search, url.search, path);
+      const expectedFrom = match.aliasOf ? new URL(origin + match.aliasOf) : url;
+      assert.equal(from.pathname, expectedFrom.pathname, path);
+      assert.equal(from.search, expectedFrom.search, path);
     }
   };
   const directPaths = [

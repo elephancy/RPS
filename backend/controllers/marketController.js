@@ -32,12 +32,25 @@ function assetVolatility(asset) {
   return Math.max(0.02, Number(asset.volatility) || 0.1);
 }
 
-function performanceBias(asset) {
-  if (asset.category !== 'rps-member') return 0;
-  const games = Math.max(1, Number(asset.games) || 0);
-  const winRate = (Number(asset.wins) || 0) / games;
-  const streakBoost = Math.min(0.25, Math.abs(Number(asset.streak) || 0) * 0.02);
-  return (winRate - 0.5) * 0.65 + streakBoost * Math.sign(asset.streak || 1);
+function meanReversion(base, current) {
+  return ((base - current) / Math.max(1, base)) * 0.08;
+}
+
+function movePrice(asset, rate) {
+  const base = asset.basePrice;
+  const current = asset.currentPrice || base;
+  const min = Math.max(5, Math.round(base * 0.25));
+  const max = Math.max(min, Math.round(base * 4));
+  asset.currentPrice = Math.max(min, Math.min(max, Math.round(current * (1 + rate))));
+  recordPricePoint(asset);
+}
+
+async function findMemberAsset(memberSlug) {
+  const escaped = memberSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const exact = new RegExp(`^${escaped}(?![\\s\\S])`, 'i');
+  const active = { category: 'rps-member', active: true };
+  return await MarketAsset.findOne({ ...active, linkedTo: exact }) ||
+    MarketAsset.findOne({ ...active, memberSlug: exact });
 }
 
 function recordPricePoint(asset) {
@@ -63,383 +76,577 @@ function recordPricePoint(asset) {
 }
 
 function driftAsset(asset) {
-  const volatility = assetVolatility(asset);
-  const randomSwing = (Math.random() - 0.5) * volatility;
-  const performance = performanceBias(asset);
-  const categoryBias = asset.category === 'crypto'
-    ? (Math.random() - 0.48) * 0.12
-    : asset.category === 'option'
-      ? (Math.random() - 0.5) * 0.18
-      : 0.02;
-  const multiplier = 1 + randomSwing + performance + categoryBias;
-  asset.currentPrice = clampPrice((asset.currentPrice || asset.basePrice) * multiplier);
+  const current = asset.currentPrice || asset.basePrice;
+  const randomSwing = (Math.random() - 0.5) * assetVolatility(asset);
+  movePrice(asset, meanReversion(asset.basePrice, current) + randomSwing);
   asset.lastDriftAt = new Date();
-  recordPricePoint(asset);
   return asset;
 }
 
-async function ensureMarketSeed() {
-  const MARKET_ASSETS = await getMarketUniverse();
-  const configuredSymbols = MARKET_ASSETS.map(asset => asset.symbol);
-  await Promise.all(MARKET_ASSETS.map(asset =>
-    MarketAsset.updateOne(
-      { symbol: asset.symbol },
-      {
-        $set: { ...asset, active: true },
-        $setOnInsert: {
-          currentPrice: asset.basePrice,
-          lastDriftAt: new Date()
-        }
-      },
-      { upsert: true }
-    )
-  ));
-  if (process.env.MARKET_PRUNE_ASSETS === 'true') {
-    await MarketAsset.updateMany(
-      { symbol: { $nin: configuredSymbols }, active: { $ne: false } },
-      { $set: { active: false } }
-    );
-  }
+exports.driftAsset = driftAsset;
+
+const DRIFT_INTERVAL = 5 * 60 * 1000;
+const QUOTE_INTERVAL = 15 * 60 * 1000;
+const CATALOG_TTL = 15 * 1000;
+const DAY = 24 * 60 * 60 * 1000;
+const USER_FIELDS = 'balance portfolio prestigeLevel activeEffects';
+const CATEGORIES = new Set(['rps-member', 'stock', 'crypto', 'option', 'all']);
+
+let seedPromise;
+let seeded = false;
+let catalog;
+let catalogLoad;
+let generation = 0;
+let background;
+let stoppingBackground;
+let nextQuoteAttempt = 0;
+let quoteFailures = 0;
+
+function invalidateCatalog() {
+  catalog = null;
+  generation += 1;
 }
 
-function applyExternalQuote(asset, quote) {
-  if (!quote?.price) return false;
-  const base = Number(asset.basePrice) || 100;
-  const external = Number(quote.price);
-  const normalized = Math.max(0.2, Math.min(5, external / base));
-  const change = Number(quote.change24h) || 0;
-  const optionDirection = asset.symbol.includes('PUT') ? -1 : 1;
-  const optionLeverage = asset.category === 'option' ? 2.5 : 1;
-
-  if (asset.category === 'option') {
-    asset.currentPrice = clampPrice(base * (1 + optionDirection * (change / 100) * optionLeverage));
-  } else {
-    asset.currentPrice = clampPrice(base * normalized);
+function ensureMarketSeed() {
+  if (seeded) return Promise.resolve();
+  if (!seedPromise) {
+    seedPromise = (async () => {
+      const assets = getMarketUniverse();
+      const now = new Date();
+      await MarketAsset.bulkWrite([
+        ...assets.map(asset => ({
+          updateOne: {
+            filter: { symbol: asset.symbol },
+            update: {
+              $set: { ...asset, active: true },
+              $setOnInsert: {
+                currentPrice: asset.basePrice,
+                priceHistory: [{ price: asset.basePrice, recordedAt: now }],
+                lastDriftAt: now
+              }
+            },
+            upsert: true
+          }
+        })),
+        {
+          updateMany: {
+            filter: { symbol: { $nin: assets.map(asset => asset.symbol) }, active: { $ne: false } },
+            update: { $set: { active: false } }
+          }
+        }
+      ]);
+      seeded = true;
+      invalidateCatalog();
+    })().finally(() => { seedPromise = null; });
   }
-  asset.externalPrice = external;
-  asset.externalChange24h = Number.isFinite(change) ? change : null;
-  asset.externalUpdatedAt = quote.updatedAt || new Date();
+  return seedPromise;
+}
+exports.ensureMarketSeed = ensureMarketSeed;
+
+function applyExternalQuote(asset, quote) {
+  if (!Number.isFinite(quote?.price) || quote.price <= 0) return false;
+  const base = asset.basePrice;
+  const change = Number.isFinite(quote.change24h) ? quote.change24h : 0;
+  const direction = asset.symbol.includes('-PUT-') ? -1 : 1;
+
+  asset.currentPrice = asset.category === 'option'
+    ? clampPrice(base * (1 + direction * (change / 100) * 2.5))
+    : clampPrice(base * Math.max(0.2, Math.min(5, quote.price / base)));
+  asset.externalPrice = quote.price;
+  asset.externalChange24h = Number.isFinite(quote.change24h) ? quote.change24h : null;
+  // Use the local fetch time so a market closure does not requeue the same symbol immediately.
+  asset.externalUpdatedAt = new Date();
   asset.lastDriftAt = new Date();
+  recordPricePoint(asset);
   return true;
 }
 
-async function refreshExternalPrices(assets) {
-  const quoteCache = new Map();
-  const batchSize = Math.max(1, Math.min(50, Number(process.env.MARKET_QUOTE_BATCH_SIZE || 8)));
-  const dueAssets = assets
-    .filter(asset => asset.active !== false && asset.externalProvider)
-    .filter(asset => !asset.externalUpdatedAt || Date.now() - new Date(asset.externalUpdatedAt).getTime() > 15 * 60 * 1000)
-    .sort((a, b) => new Date(a.externalUpdatedAt || 0) - new Date(b.externalUpdatedAt || 0))
-    .slice(0, batchSize);
+async function savePriceChange(load, change) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const asset = await load();
+    if (!asset || change(asset) === false) return null;
+    // Serialize price and history changes while allowing concurrent volume increments.
+    asset.$where = { __v: asset.__v ?? { $exists: false } };
+    asset.increment();
+    try {
+      const updated = await asset.save();
+      invalidateCatalog();
+      return updated;
+    } catch (err) {
+      if (!['VersionError', 'DocumentNotFoundError'].includes(err.name) || attempt === 3) throw err;
+    }
+  }
+}
 
-  for (const asset of dueAssets) {
-    if (asset.active === false) continue;
+async function driftMarket() {
+  const now = Date.now();
+  const filter = {
+    active: true,
+    lastDriftAt: { $lte: new Date(now - DRIFT_INTERVAL) },
+    $or: [{ externalUpdatedAt: null }, { externalUpdatedAt: { $lte: new Date(now - QUOTE_INTERVAL) } }]
+  };
+  const assets = await MarketAsset.find(filter).select('_id').lean();
+  for (let offset = 0; offset < assets.length; offset += 8) {
+    const results = await Promise.allSettled(assets.slice(offset, offset + 8).map(({ _id }) =>
+      savePriceChange(() => MarketAsset.findOne({ _id, ...filter }), driftAsset)
+    ));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) console.error('Market drift update failed:', failure.reason);
+  }
+}
 
-    let quote = null;
-    if (asset.externalProvider === 'alphavantage') {
-      const cacheKey = `${asset.category === 'crypto' ? 'crypto' : 'quote'}:${asset.externalSymbol}`;
-      if (!quoteCache.has(cacheKey)) {
-        quoteCache.set(
-          cacheKey,
-          asset.category === 'crypto'
-            ? await fetchAlphaCryptoQuote(asset.externalSymbol)
-            : await fetchAlphaQuote(asset.externalSymbol)
+async function refreshExternalPrices() {
+  if (!process.env.ALPHA_VANTAGE_API_KEY || Date.now() < nextQuoteAttempt) return;
+  const cutoff = new Date(Date.now() - QUOTE_INTERVAL);
+  const due = { $or: [{ externalUpdatedAt: null }, { externalUpdatedAt: { $lte: cutoff } }] };
+  const filter = { active: true, externalProvider: 'alphavantage', ...due };
+  const assets = await MarketAsset.find(filter)
+    .sort({ externalUpdatedAt: 1, symbol: 1 }).select('_id category externalSymbol').lean();
+
+  const groups = new Map();
+  for (const asset of assets) {
+    const crypto = asset.category === 'crypto';
+    const key = (crypto ? 'crypto:' : 'quote:') + asset.externalSymbol;
+    if (!groups.has(key)) groups.set(key, { crypto, symbol: asset.externalSymbol, ids: [] });
+    groups.get(key).ids.push(asset._id);
+  }
+
+  const limit = Math.max(1, Math.min(50, Math.trunc(Number(process.env.MARKET_QUOTE_BATCH_SIZE)) || 8));
+  const batch = [...groups.values()].slice(0, limit);
+  let failed = false;
+  for (let offset = 0; offset < batch.length && !failed; offset += 3) {
+    const results = await Promise.allSettled(batch.slice(offset, offset + 3).map(async group => {
+      const fetchQuote = group.crypto ? fetchAlphaCryptoQuote : fetchAlphaQuote;
+      const quote = await fetchQuote(group.symbol);
+      if (!Number.isFinite(quote?.price) || quote.price <= 0) return false;
+      for (const _id of group.ids) {
+        await savePriceChange(() => MarketAsset.findOne({ _id, ...filter }), asset =>
+          applyExternalQuote(asset, quote)
         );
       }
-      quote = quoteCache.get(cacheKey);
-    }
-
-    if (applyExternalQuote(asset, quote)) {
-      recordPricePoint(asset);
-      await asset.save();
-    }
-  }
-}
-
-async function refreshMarket(force = false) {
-  await ensureMarketSeed();
-  const assets = await MarketAsset.find({ active: { $ne: false } });
-  const now = Date.now();
-
-  const externalRefreshDue = force || assets.some(asset => (
-    asset.externalProvider &&
-    (!asset.externalUpdatedAt || now - new Date(asset.externalUpdatedAt).getTime() > 5 * 60 * 1000)
-  ));
-  if (externalRefreshDue) {
-    await refreshExternalPrices(assets);
+      return true;
+    }));
+    failed = results.some(result => result.status === 'rejected' || !result.value);
   }
 
-  for (const asset of assets) {
-    const elapsed = now - new Date(asset.lastDriftAt || 0).getTime();
-    if (!asset.externalProvider && (force || elapsed > 30 * 60 * 1000)) {
-      driftAsset(asset);
-      await asset.save();
-    }
+  quoteFailures = failed ? Math.min(5, quoteFailures + 1) : 0;
+  nextQuoteAttempt = failed ? Date.now() + QUOTE_INTERVAL * 2 ** quoteFailures : 0;
+}
+
+exports.initMarketBackground = function initMarketBackground() {
+  if (background) return background.ready;
+  if (stoppingBackground) return stoppingBackground.then(exports.initMarketBackground);
+  const state = { timers: [], tasks: new Set() };
+  background = state;
+
+  function schedule(task, interval) {
+    let running = false;
+    const timer = setInterval(() => {
+      if (running || background !== state) return;
+      running = true;
+      const work = Promise.resolve().then(task)
+        .catch(err => console.error('Market background task failed:', err))
+        .finally(() => {
+          running = false;
+          state.tasks.delete(work);
+        });
+      state.tasks.add(work);
+    }, interval);
+    timer.unref();
+    state.timers.push(timer);
   }
 
-  return MarketAsset.find({ active: { $ne: false } }).lean();
+  state.ready = ensureMarketSeed().then(async () => {
+    await getMarketCatalog();
+    if (background !== state) return;
+    schedule(driftMarket, DRIFT_INTERVAL);
+    schedule(refreshExternalPrices, QUOTE_INTERVAL);
+  }).catch(err => {
+    if (background === state) background = null;
+    state.timers.forEach(clearInterval);
+    throw err;
+  });
+  return state.ready;
+};
+
+exports.stopMarketBackground = function stopMarketBackground() {
+  if (stoppingBackground) return stoppingBackground;
+  const state = background;
+  background = null;
+  state?.timers.forEach(clearInterval);
+  stoppingBackground = Promise.allSettled(state ? [state.ready, ...state.tasks] : []).then(() => {
+    nextQuoteAttempt = 0;
+    quoteFailures = 0;
+    invalidateCatalog();
+    stoppingBackground = null;
+  });
+  return stoppingBackground;
+};
+
+async function readCatalog() {
+  // Include retired assets for valuation and liquidation of legacy holdings.
+  return MarketAsset.find({})
+    .select({ __v: 0, priceHistory: { $slice: -24 } })
+    .sort({ category: 1, symbol: 1 }).lean();
 }
 
-function positionValue(position, price) {
-  return Math.round((position.quantity || 0) * price);
+async function getMarketCatalog() {
+  if (catalog && Date.now() < catalog.expiresAt) return catalog;
+  if (!catalogLoad) {
+    catalogLoad = (async () => {
+      if (seedPromise) await seedPromise;
+      let version = generation;
+      let rows = await readCatalog();
+      for (let attempt = 0; version !== generation && attempt < 3; attempt += 1) {
+        version = generation;
+        rows = await readCatalog();
+      }
+      const bySymbol = new Map();
+      const assets = [];
+      for (const row of rows) {
+        const asset = normalizeMarketAsset(row);
+        bySymbol.set(asset.symbol, asset);
+        if (asset.active === false) continue;
+        const priceHistory = (asset.priceHistory || []).slice(-24).map(point => ({
+          price: point.price,
+          recordedAt: point.recordedAt,
+          ...(point.externalPrice == null ? {} : { externalPrice: point.externalPrice }),
+          ...(point.change24h == null ? {} : { change24h: point.change24h })
+        }));
+        assets.push({ ...asset, priceHistory, sparkline: priceHistory.map(point => point.price).filter(Number.isFinite) });
+      }
+      const snapshot = { assets, bySymbol, expiresAt: Date.now() + CATALOG_TTL };
+      if (version === generation) catalog = snapshot;
+      return snapshot;
+    })().finally(() => { catalogLoad = null; });
+  }
+  return catalogLoad;
 }
+exports.getMarketCatalog = getMarketCatalog;
 
-async function getPortfolioSnapshot(user) {
-  const assets = await MarketAsset.find({ active: { $ne: false } }).lean();
-  const map = new Map(assets.map(asset => [asset.symbol, asset]));
+function getPortfolioSnapshot(user, { bySymbol }) {
   const portfolio = (user.portfolio || []).map(position => {
-    const asset = map.get(position.symbol);
-    if (!asset) return null;
-    const currentValue = positionValue(position, asset.currentPrice);
-    const costBasis = Math.round((position.quantity || 0) * (position.avgPrice || 0));
+    const asset = bySymbol.get(position.symbol);
+    const quantity = position.quantity || 0;
+    const avgPrice = position.avgPrice || 0;
+    const currentPrice = asset?.currentPrice ?? avgPrice;
+    const currentValue = Math.round(quantity * currentPrice);
     return {
       ...position,
-      name: asset.name,
-      category: asset.category,
-      currentPrice: asset.currentPrice,
-      risk: roundDecimal(asset.risk, 3),
-      dividendYield: roundDecimal(asset.dividendYield, 4),
+      name: position.name && asset?.active === false ? position.name : asset?.name || position.name || position.symbol,
+      category: asset?.category || position.category,
+      quantity,
+      avgPrice,
+      currentPrice,
       currentValue,
-      gainLoss: currentValue - costBasis
+      gainLoss: currentValue - Math.round(quantity * avgPrice),
+      risk: asset?.risk ?? 0,
+      dividendYield: asset?.dividendYield ?? position.dividendYield ?? 0,
+      lastDividendAt: position.lastDividendAt ?? null
     };
-  }).filter(Boolean);
+  });
+  return { portfolio, portfolioValue: portfolio.reduce((sum, position) => sum + position.currentValue, 0) };
+}
 
-  const portfolioValue = portfolio.reduce((sum, pos) => sum + pos.currentValue, 0);
-  return { portfolio, portfolioValue };
+function marketError(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
+function respondError(res, err, fallback) {
+  if (!err.status) console.error(fallback, err);
+  return res.status(err.status || 500).json({ message: err.status ? err.message : fallback });
+}
+
+async function updatePortfolio(userId, plan, { session = null, initialUser } = {}) {
+  let user = initialUser;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    user ??= await User.findById(userId).select(USER_FIELDS).session(session).lean();
+    if (!user) throw marketError(404, 'User not found');
+
+    const portfolio = user.portfolio || [];
+    const { update, filter, result } = plan(user, portfolio);
+    if (!update) return { user, result };
+
+    // Match the array used to calculate quantities, cost basis, and cooldowns.
+    // Balance increments stay independent of deposits and other credits.
+    const updated = await User.findOneAndUpdate({
+      _id: userId,
+      ...filter,
+      $expr: { $eq: [{ $ifNull: ['$portfolio', []] }, { $literal: portfolio }] }
+    }, update, { returnDocument: 'after', session }).select(USER_FIELDS).lean();
+    if (updated) return { user: updated, result };
+    user = null;
+  }
+  throw marketError(409, 'Portfolio changed. Try again.');
+}
+
+function addMarketShares(userId, grants, { debit = 0, bonus = 0, trade = false, session, initialUser } = {}) {
+  return updatePortfolio(userId, (user, portfolio) => {
+    if (debit > 0 && user.balance < debit) throw marketError(400, 'Insufficient funds');
+    const positions = new Map(portfolio.map((position, index) => [position.symbol, index]));
+    const next = portfolio.slice();
+    for (const { asset, shares } of grants) {
+      const index = positions.get(asset.symbol);
+      const existing = next[index];
+      const quantity = (existing?.quantity || 0) + shares;
+      const avgPrice = ((existing?.avgPrice || 0) * (existing?.quantity || 0) + asset.currentPrice * shares) / quantity;
+      const position = {
+        ...existing,
+        symbol: asset.symbol,
+        name: asset.name,
+        category: asset.category,
+        quantity,
+        avgPrice,
+        dividendYield: asset.dividendYield,
+        lastDividendAt: existing?.lastDividendAt ?? null,
+        acquiredAt: existing?.acquiredAt || new Date()
+      };
+      if (index === undefined) {
+        positions.set(asset.symbol, next.length);
+        next.push(position);
+      } else {
+        next[index] = position;
+      }
+    }
+    const increment = {};
+    if (bonus !== debit) increment.balance = bonus - debit;
+    if (trade) increment.marketTrades = 1;
+    return {
+      filter: debit > 0 ? { balance: { $gte: debit } } : {},
+      update: { $set: { portfolio: next }, ...(Object.keys(increment).length && { $inc: increment }) }
+    };
+  }, { session, initialUser });
+}
+exports.addMarketShares = addMarketShares;
+
+function orderQuantity(value) {
+  if (!['number', 'string'].includes(typeof value) || (typeof value === 'string' && !/^\d+$/.test(value.trim()))) {
+    return null;
+  }
+  const amount = Number(value);
+  return Number.isInteger(amount) && amount > 0 && amount <= 10000 ? amount : null;
+}
+
+function orderSymbol(value) {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9.-]{0,31}$/i.test(value) ? value.toUpperCase() : null;
+}
+
+async function recordVolume(symbol, amount) {
+  invalidateCatalog();
+  try {
+    await MarketAsset.updateOne({ symbol }, { $inc: { volume: amount } });
+  } catch (err) {
+    // Volume is telemetry. The trade was already committed in the user's document.
+    console.error('Market volume update failed:', err);
+  } finally {
+    invalidateCatalog();
+  }
 }
 
 exports.getMarket = async (req, res) => {
   try {
-    const assets = (await refreshMarket()).map(normalizeMarketAsset);
-    const user = await User.findById(req.user.id).lean();
-    if (!user) return res.status(404).json({ message: 'User not found' });
-    const { portfolio, portfolioValue } = await getPortfolioSnapshot(user);
+    const category = req.query?.category ?? 'all';
+    if (!CATEGORIES.has(category)) throw marketError(400, 'Invalid market category');
+    const authenticatedUser = req.user;
+    // The auth middleware already loaded this account.
+    const userRead = typeof authenticatedUser.toObject === 'function'
+      ? {
+          balance: authenticatedUser.balance,
+          prestigeLevel: authenticatedUser.prestigeLevel,
+          portfolio: (authenticatedUser.portfolio || []).map(position => position.toObject())
+        }
+      : User.findById(authenticatedUser.id).select('balance portfolio prestigeLevel').lean();
+    const [snapshot, user] = await Promise.all([
+      getMarketCatalog(),
+      userRead
+    ]);
+    if (!user) throw marketError(404, 'User not found');
 
+    const balance = user.balance || 0;
+    const prestigeLevel = user.prestigeLevel || 0;
+    const threshold = prestigeThreshold(prestigeLevel);
     res.json({
-      assets,
-      portfolio,
-      portfolioValue,
-      balance: user.balance || 0,
-      prestigeLevel: user.prestigeLevel || 0,
-      prestigeMultiplier: prestigeMultiplier(user.prestigeLevel || 0),
-      threshold: prestigeThreshold(user.prestigeLevel || 0),
-      nextThreshold: prestigeThreshold(user.prestigeLevel || 0),
-      nextMultiplier: prestigeMultiplier((user.prestigeLevel || 0) + 1),
-      canPrestige: (user.balance || 0) >= prestigeThreshold(user.prestigeLevel || 0)
+      assets: category === 'all' ? snapshot.assets : snapshot.assets.filter(asset => asset.category === category),
+      ...getPortfolioSnapshot(user, snapshot),
+      balance,
+      prestigeLevel,
+      prestigeMultiplier: prestigeMultiplier(prestigeLevel),
+      threshold,
+      nextThreshold: threshold,
+      nextMultiplier: prestigeMultiplier(prestigeLevel + 1),
+      canPrestige: balance >= threshold
     });
   } catch (err) {
-    console.error('getMarket error:', err);
-    res.status(500).json({ message: 'Failed to load market' });
+    respondError(res, err, 'Failed to load market');
+  }
+};
+
+exports.getAssetHistory = async (req, res) => {
+  try {
+    const symbol = orderSymbol(req.params.symbol);
+    if (!symbol) throw marketError(404, 'Asset not found');
+    const asset = await MarketAsset.findOne({ symbol }).select({ symbol: 1, priceHistory: { $slice: -96 } }).lean();
+    if (!asset) throw marketError(404, 'Asset not found');
+    res.json({ symbol: asset.symbol, priceHistory: (asset.priceHistory || []).slice(-96) });
+  } catch (err) {
+    respondError(res, err, 'Failed to load market history');
   }
 };
 
 exports.buyAsset = async (req, res) => {
   try {
-    await ensureMarketSeed();
-    const { symbol, quantity = 1 } = req.body;
-    const amount = Math.max(1, parseInt(quantity, 10) || 1);
-    const asset = await MarketAsset.findOne({ symbol, active: { $ne: false } });
-    if (!asset) return res.status(404).json({ message: 'Asset not found' });
-
-    const cost = asset.currentPrice * amount;
-    const debit = await User.updateOne(
-      { _id: req.user.id, balance: { $gte: cost } },
-      { $inc: { balance: -cost, marketTrades: 1 } }
-    );
-    if (debit.modifiedCount !== 1) {
-      return res.status(400).json({ message: 'Insufficient funds' });
+    const { symbol: input, quantity, amount = quantity } = req.body || {};
+    const shares = orderQuantity(amount);
+    if (!shares) throw marketError(400, 'Quantity must be an integer from 1 to 10000');
+    const symbol = orderSymbol(input);
+    if (!symbol) throw marketError(404, 'Asset not found');
+    const snapshot = await getMarketCatalog();
+    const asset = snapshot.bySymbol.get(symbol);
+    if (!asset || asset.active === false) throw marketError(404, 'Asset not found');
+    if (!Number.isFinite(asset.currentPrice) || asset.currentPrice <= 0) {
+      throw marketError(503, 'Asset price unavailable');
     }
 
-    const user = await User.findById(req.user.id);
-    if (!user) return res.status(404).json({ message: 'User not found' });
-    user.portfolio = user.portfolio || [];
-    const existing = user.portfolio.find(pos => pos.symbol === symbol);
-    if (existing) {
-      const totalQty = existing.quantity + amount;
-      existing.avgPrice = ((existing.avgPrice * existing.quantity) + (asset.currentPrice * amount)) / totalQty;
-      existing.quantity = totalQty;
-      existing.dividendYield = asset.dividendYield;
-      existing.lastDividendAt = existing.lastDividendAt || null;
-    } else {
-      user.portfolio.push({
-        symbol: asset.symbol,
-        name: asset.name,
-        category: asset.category,
-        quantity: amount,
-        avgPrice: asset.currentPrice,
-        dividendYield: asset.dividendYield,
-        lastDividendAt: null
-      });
-    }
-
-    asset.volume += amount;
-    await Promise.all([user.save(), asset.save()]);
-
-    const { portfolio, portfolioValue } = await getPortfolioSnapshot(user);
-    res.json({
-      balance: user.balance,
-      portfolio,
-      portfolioValue
+    const { user } = await addMarketShares(req.user.id, [{ asset, shares }], {
+      debit: asset.currentPrice * shares, trade: true
     });
+    await recordVolume(symbol, shares);
+    res.json({ balance: user.balance, ...getPortfolioSnapshot(user, snapshot) });
   } catch (err) {
-    console.error('buyAsset error:', err);
-    res.status(500).json({ message: 'Purchase failed' });
+    respondError(res, err, 'Purchase failed');
   }
 };
 
 exports.sellAsset = async (req, res) => {
   try {
-    await ensureMarketSeed();
-    const { symbol, quantity = 1 } = req.body;
-    const amount = Math.max(1, parseInt(quantity, 10) || 1);
-    const asset = await MarketAsset.findOne({ symbol, active: { $ne: false } });
-    if (!asset) return res.status(404).json({ message: 'Asset not found' });
-
-    const user = await User.findOne({ _id: req.user.id, 'portfolio.symbol': symbol });
-    if (!user) return res.status(404).json({ message: 'User not found' });
-    const position = (user.portfolio || []).find(pos => pos.symbol === symbol);
-    if (!position || position.quantity < amount) {
-      return res.status(400).json({ message: 'Not enough holdings' });
+    const { symbol: input, quantity, amount = quantity, sellAll } = req.body || {};
+    const all = sellAll === true || amount === 'all';
+    const shares = all ? null : orderQuantity(amount);
+    if (!all && !shares) throw marketError(400, 'Quantity must be an integer from 1 to 10000 or all');
+    const symbol = orderSymbol(input);
+    if (!symbol) throw marketError(404, 'Asset not found');
+    const snapshot = await getMarketCatalog();
+    const asset = snapshot.bySymbol.get(symbol);
+    if (!asset) throw marketError(404, 'Asset not found');
+    if (!Number.isFinite(asset.currentPrice) || asset.currentPrice <= 0) {
+      throw marketError(503, 'Asset price unavailable');
     }
 
-    const payout = asset.currentPrice * amount;
-    const sell = await User.updateOne(
-      { _id: req.user.id, 'portfolio.symbol': symbol, 'portfolio.quantity': { $gte: amount } },
-      {
-        $inc: {
-          balance: payout,
-          marketTrades: 1,
-          'portfolio.$.quantity': -amount
-        }
+    const { user, result } = await updatePortfolio(req.user.id, (user, portfolio) => {
+      const index = portfolio.findIndex(position => position.symbol === symbol && position.quantity > 0);
+      const position = portfolio[index];
+      const amountSold = all ? position?.quantity : shares;
+      if (!position || !Number.isFinite(amountSold) || position.quantity < amountSold) {
+        throw marketError(400, 'Not enough holdings');
       }
-    );
-    if (sell.modifiedCount !== 1) {
-      return res.status(400).json({ message: 'Not enough holdings' });
-    }
-    await User.updateOne(
-      { _id: req.user.id },
-      { $pull: { portfolio: { symbol, quantity: { $lte: 0 } } } }
-    );
-    asset.volume += amount;
-    await asset.save();
+      const payout = asset.currentPrice * amountSold;
+      const next = portfolio.slice();
+      if (position.quantity === amountSold) next.splice(index, 1);
+      else next[index] = { ...position, quantity: position.quantity - amountSold };
 
-    const updatedUser = await User.findById(req.user.id);
-
-    const { portfolio, portfolioValue } = await getPortfolioSnapshot(updatedUser);
-    res.json({
-      balance: updatedUser.balance,
-      payout,
-      portfolio,
-      portfolioValue
+      return {
+        filter: { portfolio: { $elemMatch: { symbol, quantity: { $gte: amountSold } } } },
+        update: { $set: { portfolio: next }, $inc: { balance: payout, marketTrades: 1 } },
+        result: { payout, amountSold }
+      };
     });
+    await recordVolume(symbol, result.amountSold);
+    res.json({ balance: user.balance, payout: result.payout, ...getPortfolioSnapshot(user, snapshot) });
   } catch (err) {
-    console.error('sellAsset error:', err);
-    res.status(500).json({ message: 'Sell failed' });
+    respondError(res, err, 'Sell failed');
   }
 };
 
 exports.claimDividends = async (req, res) => {
   try {
-    await ensureMarketSeed();
-    const user = await User.findById(req.user.id);
-    if (!user) return res.status(404).json({ message: 'User not found' });
-    const assets = await MarketAsset.find({ active: { $ne: false } }).lean();
-    const assetMap = new Map(assets.map(asset => [asset.symbol, asset]));
-    const now = Date.now();
-    let total = 0;
-
-    user.portfolio = user.portfolio || [];
-    for (const position of user.portfolio) {
-      const asset = assetMap.get(position.symbol);
-      if (!asset || !asset.dividendYield) continue;
-      const last = new Date(position.lastDividendAt || 0).getTime();
-      if (now - last < 24 * 60 * 60 * 1000) continue;
-
-      const base = position.quantity * asset.currentPrice * asset.dividendYield;
-      const payout = Math.max(0, Math.round(base * rewardMultiplier(user)));
-      if (payout > 0) {
-        total += payout;
-        position.lastDividendAt = new Date();
-      }
-    }
-
-    if (total > 0) {
-      user.balance += total;
-      user.dividendsClaimed = (user.dividendsClaimed || 0) + total;
-      await user.save();
-    }
-
-    const { portfolio, portfolioValue } = await getPortfolioSnapshot(user);
-    res.json({
-      dividendTotal: total,
-      balance: user.balance,
-      portfolio,
-      portfolioValue
+    const snapshot = await getMarketCatalog();
+    const now = new Date();
+    const { user, result: dividendTotal } = await updatePortfolio(req.user.id, (user, portfolio) => {
+      let total = 0;
+      const multiplier = rewardMultiplier(user);
+      const next = portfolio.map(position => {
+        const asset = snapshot.bySymbol.get(position.symbol);
+        if (!asset?.dividendYield || asset.active === false ||
+            now - new Date(position.lastDividendAt || 0) < DAY) return position;
+        const amount = Math.round(position.quantity * asset.currentPrice * asset.dividendYield * multiplier);
+        if (!Number.isFinite(amount) || amount <= 0) return position;
+        total += amount;
+        return { ...position, lastDividendAt: now };
+      });
+      return {
+        update: total ? { $set: { portfolio: next }, $inc: { balance: total, dividendsClaimed: 1 } } : null,
+        result: total
+      };
     });
+    res.json({ dividendTotal, balance: user.balance, ...getPortfolioSnapshot(user, snapshot) });
   } catch (err) {
-    console.error('claimDividends error:', err);
-    res.status(500).json({ message: 'Failed to claim dividends' });
+    respondError(res, err, 'Failed to claim dividends');
   }
 };
 
 exports.prestige = async (req, res) => {
   try {
-    await ensureMarketSeed();
-    const user = await User.findById(req.user.id);
-    if (!user) return res.status(404).json({ message: 'User not found' });
+    const user = await User.findById(req.user.id).select('prestigeLevel').lean();
+    if (!user) throw marketError(404, 'User not found');
     const currentLevel = user.prestigeLevel || 0;
     const required = prestigeThreshold(currentLevel);
-    if ((user.balance || 0) < required) {
-      return res.status(400).json({ message: `Reach ${required.toLocaleString()} coins to prestige.` });
-    }
-
-    user.balance = PRESTIGE_RESET_BALANCE;
-    user.portfolio = [];
-    user.prestigeLevel = currentLevel + 1;
-    user.prestigeResets = (user.prestigeResets || 0) + 1;
-    user.prestigeMultiplier = prestigeMultiplier(user.prestigeLevel);
-    user.lastPrestigeAt = new Date();
-    await user.save();
+    const nextLevel = currentLevel + 1;
+    const updated = await User.findOneAndUpdate({
+      _id: req.user.id,
+      prestigeLevel: currentLevel === 0 ? { $in: [0, null] } : currentLevel,
+      balance: { $gte: required }
+    }, {
+      $set: {
+        balance: PRESTIGE_RESET_BALANCE, portfolio: [], prestigeLevel: nextLevel,
+        prestigeMultiplier: prestigeMultiplier(nextLevel), lastPrestigeAt: new Date()
+      },
+      $inc: { prestigeResets: 1 }
+    }, { returnDocument: 'after' }).select('balance prestigeLevel prestigeMultiplier').lean();
+    if (!updated) throw marketError(400, `Reach ${required.toLocaleString()} coins to prestige.`);
 
     res.json({
       message: 'Prestige complete',
-      balance: user.balance,
-      prestigeLevel: user.prestigeLevel,
-      prestigeMultiplier: user.prestigeMultiplier,
-      nextThreshold: prestigeThreshold(user.prestigeLevel),
-      nextMultiplier: prestigeMultiplier(user.prestigeLevel + 1)
+      balance: updated.balance,
+      prestigeLevel: updated.prestigeLevel,
+      prestigeMultiplier: updated.prestigeMultiplier,
+      nextThreshold: prestigeThreshold(nextLevel),
+      nextMultiplier: prestigeMultiplier(nextLevel + 1)
     });
   } catch (err) {
-    console.error('prestige error:', err);
-    res.status(500).json({ message: 'Prestige failed' });
+    respondError(res, err, 'Prestige failed');
   }
 };
 
-exports.recordRpsMarketOutcome = async (botName, userWon) => {
+async function applyRpsOutcome(memberSlug, outcome) {
+  if (typeof memberSlug !== 'string' || !memberSlug.trim() || !['win', 'lose', 'loss'].includes(outcome)) return;
+  const userWon = outcome === 'win';
   try {
-    await ensureMarketSeed();
-    const asset = await MarketAsset.findOne({ linkedTo: botName });
-    if (!asset) return;
-
-    asset.games += 1;
-    if (userWon) {
-      asset.wins += 1;
-      asset.streak = asset.streak >= 0 ? asset.streak + 1 : 1;
-    } else {
-      asset.losses += 1;
-      asset.streak = asset.streak <= 0 ? asset.streak - 1 : -1;
-    }
-
-    const trendBias = userWon ? -0.06 : 0.08;
-    const streakBias = Math.max(-0.16, Math.min(0.16, asset.streak * 0.02));
-    const volatility = assetVolatility(asset);
-    const swing = (Math.random() - 0.5) * volatility;
-    const multiplier = 1 + trendBias + streakBias + swing;
-    asset.currentPrice = clampPrice(asset.currentPrice * multiplier);
-    asset.lastDriftAt = new Date();
-    recordPricePoint(asset);
-    await asset.save();
+    return await savePriceChange(() => findMemberAsset(memberSlug.trim()), asset => {
+      asset.games += 1;
+      if (userWon) {
+        asset.losses += 1;
+        asset.streak = asset.streak <= 0 ? asset.streak - 1 : -1;
+      } else {
+        asset.wins += 1;
+        asset.streak = asset.streak >= 0 ? asset.streak + 1 : 1;
+      }
+      const trend = userWon ? -0.04 : 0.04;
+      movePrice(asset, trend + 0.1 * meanReversion(asset.basePrice, asset.currentPrice));
+      asset.lastDriftAt = new Date();
+    });
   } catch (err) {
-    console.error('recordRpsMarketOutcome error:', err);
+    console.error('Market RPS outcome update failed:', err);
   }
+}
+exports.applyRpsOutcome = applyRpsOutcome;
+exports.recordRpsMarketOutcome = (memberSlug, outcome) =>
+  applyRpsOutcome(memberSlug, typeof outcome === 'boolean' ? (outcome ? 'win' : 'lose') : outcome);
+
+exports.applyReactionMomentum = async (memberSlug, relativeScore) => {
+  if (typeof memberSlug !== 'string' || !memberSlug.trim() || !Number.isFinite(relativeScore)) return;
+  return savePriceChange(() => findMemberAsset(memberSlug.trim()), asset => {
+    const momentum = Math.max(-0.06, Math.min(0.06, relativeScore * 0.06));
+    asset.currentPrice = clampPrice((asset.currentPrice || asset.basePrice) * (1 + momentum));
+    recordPricePoint(asset);
+  });
 };

@@ -34,7 +34,6 @@ const badgeList = [
   { name:'Puzzle Enthusiast',      description:'Solved 20 puzzles',          condition: u => u.puzzleSolves >= 20 },
   { name:'Puzzle Master',          description:'Solved 100 puzzles',         condition: u => u.puzzleSolves >= 100 },
 
-  { name:'Click Crafter',          description:'Made 1 000 frenzy clicks',   condition: u => u.clickFrenzyClicks >= 1000 },
 
   { name:'Casino Fan',             description:'Played 100 casino rounds',   condition: u => u.casinoPlays >= 100 },
   { name:'Casino King',            description:'Won 50 casino rounds',       condition: u => u.casinoWins >= 50 },
@@ -68,6 +67,7 @@ const checkAndAwardBadges = async userId => {
   const user = await User.findById(userId)
   if (!user) return
 
+  const originalCount = user.badges.length
   for (const badge of badgeList) {
     const hasIt = user.badges.some(b => b.name === badge.name)
     if (!hasIt && badge.condition(user)) {
@@ -79,7 +79,7 @@ const checkAndAwardBadges = async userId => {
     }
   }
 
-  await user.save()
+  if (user.badges.length !== originalCount) await user.save()
 }
 
 module.exports = checkAndAwardBadges

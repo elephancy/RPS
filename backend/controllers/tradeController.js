@@ -5,14 +5,38 @@ const { positiveInt } = require('../utils/inputValidation');
 
 function normalizeTradeItems(items) {
   if (!Array.isArray(items) || items.length < 1 || items.length > 25) return null;
-  const normalized = [];
-  for (const item of items) {
-    const quantity = positiveInt(item.quantity, { min: 1, max: 999 });
-    if (!item.itemId || !quantity) return null;
-    normalized.push({ itemId: String(item.itemId), quantity });
+  const totals = new Map();
+  for (const entry of items) {
+    if (!entry || !mongoose.isObjectIdOrHexString(entry.itemId)) return null;
+    const itemId = String(entry.itemId).toLowerCase();
+    const quantity = positiveInt(entry.quantity, { min: 1, max: 999 });
+    if (!quantity) return null;
+    const total = (totals.get(itemId) || 0) + quantity;
+    if (total > 999) return null;
+    totals.set(itemId, total);
   }
-  return normalized;
+  return [...totals].map(([itemId, quantity]) => ({ itemId, quantity }));
 }
+
+async function reservedQuantities(userId, { except, session = null } = {}) {
+  const trades = await Trade.find({
+    ...(except ? { _id: { $ne: except } } : {}),
+    status: { $in: ['pending', 'responded'] },
+    expiresAt: { $gt: new Date() },
+    $or: [{ fromUser: userId }, { toUser: userId }],
+  }).session(session);
+  const totals = new Map();
+  for (const trade of trades) {
+    const items = String(trade.fromUser) === String(userId) ? trade.fromItems : trade.toItems;
+    for (const { item, quantity } of items) {
+      const key = String(item);
+      totals.set(key, (totals.get(key) || 0) + quantity);
+    }
+  }
+  return totals;
+}
+
+exports.reservedQuantities = reservedQuantities;
 
 exports.getTrades = async (req, res) => {
   try {
@@ -46,11 +70,15 @@ exports.createTradeRequest = async (req, res) => {
 
     const toUser = await User.findOne({ username: toUsername });
     if (!toUser) return res.status(400).json({ message: 'Recipient user not found' });
+    if (String(toUser._id) === String(req.user.id)) {
+      return res.status(400).json({ message: 'Cannot trade with yourself' });
+    }
 
     const fromUser = await User.findById(req.user.id).populate('inventory.item');
     const inventoryMap = new Map();
 
     for (const { item, quantity } of fromUser.inventory) {
+      if (!item) continue;
       inventoryMap.set(
         item._id.toString(),
         (inventoryMap.get(item._id.toString()) || 0) + quantity
@@ -68,19 +96,7 @@ exports.createTradeRequest = async (req, res) => {
       }
     }
 
-    const activeTrades = await Trade.find({
-      status: { $in: ['pending', 'responded'] },
-      $or: [{ fromUser: req.user.id }, { toUser: req.user.id }],
-    });
-    const lockedCounts = new Map();
-    for (const trade of activeTrades) {
-      const reserved = trade.fromUser.toString() === req.user.id ? trade.fromItems : trade.toItems;
-      for (const { item, quantity } of reserved) {
-        const key = item.toString();
-        lockedCounts.set(key, (lockedCounts.get(key) || 0) + quantity);
-      }
-    }
-
+    const lockedCounts = await reservedQuantities(req.user.id);
     for (const { item, quantity } of formattedItems) {
       const total = inventoryMap.get(item) || 0;
       const locked = lockedCounts.get(item) || 0;
@@ -90,7 +106,7 @@ exports.createTradeRequest = async (req, res) => {
     }
 
     const enrichedFromItems = formattedItems.map(({ item, quantity }) => {
-      const match = fromUser.inventory.find((i) => i.item._id.toString() === item);
+      const match = fromUser.inventory.find((i) => i.item?._id.toString() === item);
       return {
         item,
         quantity,
@@ -126,7 +142,10 @@ exports.respondToTrade = async (req, res) => {
       return res.status(403).json({ message: 'Unauthorized or trade not found' });
     }
 
-    if (trade.status !== 'pending') {
+    if (String(trade.fromUser) === String(trade.toUser)) {
+      return res.status(400).json({ message: 'Cannot trade with yourself' });
+    }
+    if (trade.status !== 'pending' || trade.expiresAt <= new Date()) {
       return res.status(400).json({ message: 'Trade is not pending' });
     }
 
@@ -141,6 +160,7 @@ exports.respondToTrade = async (req, res) => {
       const user = await User.findById(req.user.id).populate('inventory.item');
       const inventoryMap = new Map();
       for (const { item, quantity } of user.inventory) {
+        if (!item) continue;
         inventoryMap.set(
           item._id.toString(),
           (inventoryMap.get(item._id.toString()) || 0) + quantity
@@ -153,20 +173,7 @@ exports.respondToTrade = async (req, res) => {
         }
       }
 
-      const activeTrades = await Trade.find({
-        _id: { $ne: id },
-        status: { $in: ['pending', 'responded'] },
-        $or: [{ fromUser: req.user.id }, { toUser: req.user.id }],
-      });
-      const lockedCounts = new Map();
-      for (const t of activeTrades) {
-        const reserved = t.fromUser.toString() === req.user.id ? t.fromItems : t.toItems;
-        for (const e of reserved) {
-          const key = e.item.toString();
-          lockedCounts.set(key, (lockedCounts.get(key) || 0) + e.quantity);
-        }
-      }
-
+      const lockedCounts = await reservedQuantities(req.user.id, { except: id });
       for (const { itemId, quantity } of normalizedToItems) {
         const available = inventoryMap.get(itemId) || 0;
         const locked = lockedCounts.get(itemId) || 0;
@@ -178,7 +185,7 @@ exports.respondToTrade = async (req, res) => {
       }
 
       const enriched = normalizedToItems.map(({ itemId, quantity }) => {
-        const match = user.inventory.find((i) => i.item._id.toString() === itemId);
+        const match = user.inventory.find((i) => i.item?._id.toString() === itemId);
         return {
           item: itemId,
           quantity,
@@ -240,6 +247,9 @@ exports.finalizeTrade = async (req, res) => {
         throw error;
       }
 
+      if (String(trade.fromUser) === String(trade.toUser)) {
+        throw Object.assign(new Error('Cannot trade with yourself'), { status: 400 });
+      }
       const fromUser = await User.findById(trade.fromUser).session(session);
       const toUser = await User.findById(trade.toUser).session(session);
       if (!fromUser || !toUser) {

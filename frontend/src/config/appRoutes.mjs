@@ -29,17 +29,12 @@ export const appRoutes = [
   { path: '/investments', label: 'Investments', icon: 'market', entry: 'dashboard', aliasOf: '/market' },
 
   { path: '/games', label: 'Games', icon: 'games', entry: 'navbar' },
-  { path: '/games/advanced-arcade', label: 'Advanced Arcade', icon: 'games', entry: 'games' },
+  { path: '/games/advanced-arcade', label: 'Crash & Risk Desk', icon: 'games', entry: 'games', aliasOf: '/games/casino?game=crash' },
   { path: '/games/spinner', label: 'Spinner', icon: 'coins', entry: 'games' },
   { path: '/games/minefield', label: 'Minefield', icon: 'games', entry: 'games' },
   { path: '/games/casino', label: 'Casino', icon: 'bets', entry: 'games' },
-  { path: '/games/click-frenzy', label: 'Click Frenzy', icon: 'activity', entry: 'games' },
   { path: '/games/rps', label: 'RPS Arena', icon: 'games', entry: 'games' },
-  { path: '/games/puzzle-rush', label: 'Puzzle Rush', icon: 'tasks', entry: 'games' },
-  { path: '/games/virtual-pet', label: 'Pet Sanctuary', icon: 'pet', entry: 'games' },
-  { path: '/games/virtual-pet/gacha', label: 'Critter Gacha', icon: 'sparkles', entry: 'games' },
-  { path: '/games/virtual-pet/shop', label: 'Pet Shop', icon: 'store', entry: 'games' },
-  { path: '/games/virtual-pet/breeding', label: 'Breeding Lab', icon: 'pet', entry: 'games' }
+  { path: '/games/puzzle-rush', label: 'Infinite Visual Puzzles', icon: 'tasks', entry: 'games' },
 ];
 
 export const dashboardRoutes = appRoutes.filter(route =>
@@ -52,7 +47,6 @@ export const dashboardRoutes = appRoutes.filter(route =>
 export const homeFeatureRoutes = [
   '/bets',
   '/games',
-  '/games/virtual-pet',
   '/store',
   '/economy',
   '/market',

@@ -11,9 +11,8 @@ const gameProgressSchema = new mongoose.Schema({
   unlockedGames: {
     type: [String],
     default: [
-      'casino','spinner','minefield','mystery-box',
-      'gacha','click-frenzy','rps','idle-ngu','market',
-      'puzzle-rush','daily-arcade','merge-lab','critters','factory-tycoon','quiz-duel'
+      'casino', 'crash', 'spinner', 'minefield', 'rps', 'market',
+      'puzzle-rush', 'daily-arcade', 'plinko', 'tower', 'puzzles'
     ]
   },
 
@@ -22,16 +21,12 @@ const gameProgressSchema = new mongoose.Schema({
       spinner: { type: Date },
       spinner12: { type: Date },
       spinnerDaily: { type: Date },
-      spinnerWeekly: { type: Date },
-      clickFrenzy: { type: Date }
+      spinnerWeekly: { type: Date }
     },
     default: {}
   },
-  
-  frenzyTotal:        { type: Number, default: 0 },
-  frenzyResetAt:      { type: Date,   default: null },
-  nguUpgrades:        { type: Number, default: 0 },
-  idleEarnings:       { type: Number, default: 0 },
+
+  puzzleSolvedByType: { type: Map, of: Number, default: {} },
   rpsWins:            { type: Number, default: 0 },
   rpsGames:           { type: Number, default: 0 },
   puzzleRushTotal:    { type: Number, default: 0 },
@@ -70,7 +65,3 @@ const gameProgressSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 module.exports = mongoose.model('GameProgress', gameProgressSchema);
-
-
-
-

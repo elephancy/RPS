@@ -8,22 +8,32 @@ exports.authenticate = async (req, res, next) => {
   }
 
   const token = authHeader.split(' ')[1];
+  let decoded;
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(decoded.id).select('-password +tokenVersion');
-    if (!user) return res.status(401).json({ message: 'User not found' });
-    if (Number(decoded.tokenVersion || 0) !== Number(user.tokenVersion || 0)) {
-      return res.status(401).json({ message: 'Token has been revoked' });
-    }
-    if (user.status && user.status !== 'active') {
-      return res.status(403).json({ message: 'Account is not active' });
-    }
-
-    req.user = user;
-    next();
-  } catch (err) {
-    res.status(401).json({ message: 'Invalid token' });
+    decoded = jwt.verify(token, process.env.JWT_SECRET);
+  } catch {
+    return res.status(401).json({ message: 'Invalid token' });
   }
+  if (!decoded?.id) return res.status(401).json({ message: 'Invalid token' });
+
+  let user;
+  try {
+    user = await User.findById(decoded.id).select('-password +tokenVersion');
+  } catch (err) {
+    if (err.name === 'CastError') return res.status(401).json({ message: 'Invalid token' });
+    console.error('Account lookup failed:', err.name);
+    return res.status(503).json({ message: 'Account lookup is temporarily unavailable' });
+  }
+  if (!user) return res.status(401).json({ message: 'User not found' });
+  if (Number(decoded.tokenVersion || 0) !== Number(user.tokenVersion || 0)) {
+    return res.status(401).json({ message: 'Token has been revoked' });
+  }
+  if (user.status && user.status !== 'active') {
+    return res.status(403).json({ message: 'Account is not active' });
+  }
+
+  req.user = user;
+  return next();
 };
 
 exports.authorize = (...roles) => {

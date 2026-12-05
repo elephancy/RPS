@@ -1,17 +1,18 @@
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
-import { motion } from 'framer-motion';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
   BadgeDollarSign,
-  RefreshCcw,
+  RotateCcw,
   ShieldAlert,
   TrendingUp
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useAuth } from '../../context/AuthContext';
 import { API_BASE } from '../../api';
+import RollingBalance from '../../components/RollingBalance';
 import { EmptyState, PageFrame, PageHero, RiskBadge, StatCard } from '../../components/ui/page';
+import soundEngine from '../../utils/soundEngine';
 
 const CATEGORY_TONE = {
   stock: 'from-sky-500/20 to-cyan-500/10',
@@ -30,6 +31,14 @@ const ART_PALETTE = {
 const formatPercent = (value) => `${((Number(value) || 0) * 100).toFixed(1)}%`;
 const formatMultiplier = (value) => `${Number(value || 1).toFixed(1)}x`;
 const PAGE_SIZE_OPTIONS = [12, 24, 48];
+const MARKET_CATEGORIES = [
+  ['rps-member', 'Member Stocks'],
+  ['all', 'All'],
+  ['stock', 'Stocks'],
+  ['crypto', 'Crypto'],
+  ['option', 'Options'],
+];
+const assetArtworkCache = new Map();
 
 function riskBand(asset) {
   const risk = Number(asset.risk) || 0;
@@ -47,6 +56,9 @@ function assetTag(asset) {
 
 function assetArtworkSrc(asset) {
   if (asset.logoUrl || asset.image) return asset.logoUrl || asset.image;
+  const key = `${asset.symbol}:${asset.category}`;
+  const cached = assetArtworkCache.get(key);
+  if (cached) return cached;
   const [a, b, c] = ART_PALETTE[asset.category] || ART_PALETTE.stock;
   const symbol = String(asset.symbol || '?').slice(0, 9);
   const category = String(asset.category || 'asset').replace('-', ' ').toUpperCase();
@@ -72,121 +84,73 @@ function assetArtworkSrc(asset) {
       <text x="28" y="118" fill="white" font-family="Inter,Arial,sans-serif" font-size="44" font-weight="900" letter-spacing="1">${symbol}</text>
       <text x="28" y="187" fill="rgba(255,255,255,.74)" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="700">RPS MARKET CARD</text>
     </svg>`;
-  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  const src = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  assetArtworkCache.set(key, src);
+  return src;
 }
 
-function smoothPath(points) {
-  if (points.length < 2) return '';
-  return points.reduce((path, point, index) => {
-    if (index === 0) return `M ${point.x.toFixed(2)} ${point.y.toFixed(2)}`;
-    const previous = points[index - 1];
-    const controlX = previous.x + (point.x - previous.x) * 0.5;
-    return `${path} C ${controlX.toFixed(2)} ${previous.y.toFixed(2)}, ${controlX.toFixed(2)} ${point.y.toFixed(2)}, ${point.x.toFixed(2)} ${point.y.toFixed(2)}`;
-  }, '');
-}
+const Sparkline = React.memo(function Sparkline({ values, label }) {
+  const series = useMemo(() => {
+    const prices = (values ?? []).filter(Number.isFinite);
+    if (prices.length < 2) return null;
+    const min = Math.min(...prices);
+    const max = Math.max(...prices);
+    const range = max - min;
+    const points = prices.map((price, i) => `${(2 + 156 * i / (prices.length - 1)).toFixed(2)},${(range ? 38 - 34 * (price - min) / range : 21).toFixed(2)}`).join(' ');
+    return { points, min, max, rising: prices.at(-1) >= prices[0] };
+  }, [values]);
 
-function MarketChart({ asset }) {
-  const rawHistory = Array.isArray(asset.priceHistory) ? asset.priceHistory : [];
-  const history = rawHistory
-    .map(point => ({
-      price: Number(point.price),
-      recordedAt: point.recordedAt ? new Date(point.recordedAt) : null
-    }))
-    .filter(point => Number.isFinite(point.price) && point.price > 0)
-    .slice(-48);
-  const currentPrice = Number(asset.currentPrice) || 0;
-  const values = history.length >= 2
-    ? history.map(point => point.price)
-    : [currentPrice * 0.992, currentPrice || 1, currentPrice * 1.006].filter(value => Number.isFinite(value) && value > 0);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const spread = Math.max(1, max - min);
-  const chartPoints = values.map((value, index) => ({
-    x: values.length === 1 ? 8 : 8 + (index / (values.length - 1)) * 184,
-    y: 96 - ((value - min) / spread) * 72,
-    value
-  }));
-  const linePath = smoothPath(chartPoints);
-  const areaPath = `${linePath} L 192 112 L 8 112 Z`;
-  const first = values[0] || currentPrice;
-  const last = values[values.length - 1] || currentPrice;
-  const change = last - first;
-  const changePct = first ? change / first : 0;
-  const positive = change >= 0;
-  const stroke = positive ? '#5eead4' : '#fb7185';
-  const gradientId = `market-gradient-${String(asset.symbol || 'asset').replace(/[^a-zA-Z0-9]/g, '-')}`;
-  const glowId = `${gradientId}-glow`;
-  const latestPoint = chartPoints[chartPoints.length - 1];
-  const firstTime = history[0]?.recordedAt;
-  const lastTime = history[history.length - 1]?.recordedAt;
-
+  if (!series) return <p className="text-xs text-slate-300">Price history is still building</p>;
   return (
-    <div className="relative overflow-hidden rounded-[26px] border border-white/10 bg-[linear-gradient(180deg,rgba(255,255,255,0.08),rgba(255,255,255,0.025))] p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_22px_60px_rgba(0,0,0,0.22)]">
-      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_18%_10%,rgba(255,255,255,0.12),transparent_34%),radial-gradient(circle_at_85%_0%,rgba(34,211,238,0.13),transparent_36%)]" />
-      <div className="relative">
-        <div className="mb-3 flex items-start justify-between gap-3">
-          <div>
-            <div className="text-[10px] uppercase tracking-[0.26em] ">Price action</div>
-            <div className="mt-1 text-2xl font-black text-white">{Number(last || 0).toLocaleString()}</div>
-          </div>
-          <div className={`rounded-full border px-3 py-1 text-xs font-black ${positive ? 'border-emerald-200/25  text-emerald-100' : 'border-rose-200/25  text-rose-100'}`}>
-            {positive ? '+' : ''}{formatPercent(changePct)}
-          </div>
-        </div>
+    <svg viewBox="0 0 160 42" role="img" aria-label={`${label}, low ${series.min}, high ${series.max}`} className="h-11 w-full">
+      <path d="M2 38H158 M2 21H158" stroke="#ffffff20" strokeDasharray="3 4" />
+      <polyline points={series.points} stroke={series.rising ? '#6ee7b7' : '#fda4af'} strokeWidth="2"
+        vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" fill="none" />
+    </svg>
+  );
+});
 
-        <svg viewBox="0 0 200 122" className="h-32 w-full overflow-visible" role="img" aria-label={`${asset.symbol} price chart`}>
-          <defs>
-            <linearGradient id={gradientId} x1="0" x2="0" y1="0" y2="1">
-              <stop offset="0%" stopColor={stroke} stopOpacity="0.34" />
-              <stop offset="68%" stopColor={stroke} stopOpacity="0.07" />
-              <stop offset="100%" stopColor={stroke} stopOpacity="0" />
-            </linearGradient>
-            <filter id={glowId} x="-20%" y="-60%" width="140%" height="220%">
-              <feGaussianBlur stdDeviation="3" result="blur" />
-              <feMerge>
-                <feMergeNode in="blur" />
-                <feMergeNode in="SourceGraphic" />
-              </feMerge>
-            </filter>
-          </defs>
-          {[24, 48, 72, 96].map(y => (
-            <path key={y} d={`M 8 ${y} H 192`} stroke="rgba(255,255,255,0.075)" strokeWidth="1" strokeDasharray="2 7" />
-          ))}
-          {[54, 100, 146].map(x => (
-            <path key={x} d={`M ${x} 14 V 112`} stroke="rgba(255,255,255,0.045)" strokeWidth="1" />
-          ))}
-          <path d={areaPath} fill={`url(#${gradientId})`} />
-          <path d={linePath} fill="none" stroke="rgba(255,255,255,0.2)" strokeWidth="7" strokeLinecap="round" strokeLinejoin="round" opacity="0.22" />
-          <path d={linePath} fill="none" stroke={stroke} strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" filter={`url(#${glowId})`} />
-          {latestPoint && (
-            <>
-              <path d={`M ${latestPoint.x.toFixed(2)} 14 V 112`} stroke={stroke} strokeOpacity="0.18" strokeWidth="1" strokeDasharray="4 5" />
-              <circle cx={latestPoint.x} cy={latestPoint.y} r="6" fill="#020617" stroke={stroke} strokeWidth="3" />
-              <circle cx={latestPoint.x} cy={latestPoint.y} r="11" fill={stroke} opacity="0.12" />
-            </>
-          )}
-        </svg>
+function PriceHistory({ symbol, token }) {
+  const [history, setHistory] = useState(null);
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
 
-        <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
-          <div className="rounded-2xl  p-2">
-            <div className="text-white/35">Low</div>
-            <div className="mt-1 font-bold text-white/80">{Math.round(min).toLocaleString()}</div>
-          </div>
-          <div className="rounded-2xl  p-2">
-            <div className="text-white/35">High</div>
-            <div className="mt-1 font-bold text-white/80">{Math.round(max).toLocaleString()}</div>
-          </div>
-          <div className="rounded-2xl  p-2">
-            <div className="text-white/35">Ticks</div>
-            <div className="mt-1 font-bold text-white/80">{history.length || 'Live'}</div>
-          </div>
-        </div>
+  useEffect(() => {
+    const controller = new AbortController();
+    setError('');
+    fetch(`${API_BASE}/api/markets/${encodeURIComponent(symbol)}/history`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal,
+    }).then(async response => {
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || 'Could not load price history.');
+      if (!controller.signal.aborted) setHistory(data.priceHistory);
+    }).catch(failure => {
+      if (!controller.signal.aborted) setError(failure.message);
+    });
+    return () => controller.abort();
+  }, [retry, symbol, token]);
 
-        <div className="mt-3 flex items-center justify-between gap-3 text-[11px] uppercase tracking-[0.2em] text-white/35">
-          <span>{firstTime ? firstTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Sim start'}</span>
-          <span>{lastTime ? lastTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Now'}</span>
-        </div>
-      </div>
+  const values = useMemo(() => history?.map(point => point.price), [history]);
+  if (error) return <p role="alert" className="flex items-center gap-2 text-xs text-rose-200">
+    {error}
+    <button type="button" aria-label="Retry loading price history" title="Retry" onClick={() => setRetry(value => value + 1)}><RotateCcw size={16} /></button>
+  </p>;
+  return history ? <div className="space-y-1">
+    <Sparkline values={values} label={`${symbol} price history`} />
+    <p className="text-xs text-slate-300">{history.length} recorded quotes</p>
+  </div> : <p role="status" className="text-xs text-slate-300">Loading price history…</p>;
+}
+
+function MarketChart({ asset, token }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div className="rounded-xl border border-white/10 bg-black/25 p-3">
+      <Sparkline values={asset.sparkline} label={`${asset.symbol} recent prices`} />
+      <details onToggle={event => setExpanded(event.currentTarget.open)} className="mt-1 text-xs text-cyan-100">
+        <summary className="cursor-pointer">Price history</summary>
+        {expanded && <PriceHistory symbol={asset.symbol} token={token} />}
+      </details>
     </div>
   );
 }
@@ -206,7 +170,7 @@ function AssetArt({ asset }) {
           <div className="text-xs uppercase tracking-[0.22em] text-white/60">{asset.category?.replace('-', ' ')}</div>
           <div className="text-xl font-black text-white drop-shadow">{asset.symbol}</div>
         </div>
-        <div className="rounded-full border border-white/15 bg-black/35 px-3 py-1 text-xs font-semibold text-white/80 backdrop-blur">
+        <div className="rounded-full border border-white/15 bg-black/35 px-3 py-1 text-xs font-semibold text-white/80">
           {Number(asset.currentPrice || 0).toLocaleString()}
         </div>
       </div>
@@ -215,17 +179,20 @@ function AssetArt({ asset }) {
 }
 
 export default function Market() {
-  const { token, refreshUser, user } = useAuth();
+  const { token, syncBalance, user } = useAuth();
   const [market, setMarket] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState(false);
   const [amounts, setAmounts] = useState({});
-  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState('rps-member');
   const [riskFilter, setRiskFilter] = useState('all');
   const [sortBy, setSortBy] = useState('symbol');
   const [pageSize, setPageSize] = useState(12);
   const [page, setPage] = useState(1);
   const [query, setQuery] = useState('');
+  const request = useRef(null);
+  const actionPending = useRef(false);
   const deferredQuery = useDeferredValue(query);
 
   const loadMarket = useCallback(async () => {
@@ -233,35 +200,53 @@ export default function Market() {
       setLoading(false);
       return;
     }
+    if (actionPending.current) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
+    setLoadError('');
     try {
-      const res = await fetch(`${API_BASE}/api/markets`, {
-        headers: { Authorization: `Bearer ${token}` }
+      const res = await fetch(`${API_BASE}/api/markets?category=${encodeURIComponent(categoryFilter)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || 'Failed to load market');
-      setMarket(data);
+      if (!controller.signal.aborted) setMarket({ ...data, snapshotCategory: categoryFilter });
     } catch (err) {
-      toast.error(err.message);
+      if (!controller.signal.aborted) setLoadError(err.message);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        request.current = null;
+        setLoading(false);
+      }
     }
-  }, [token]);
+  }, [categoryFilter, token]);
 
   useEffect(() => {
-    loadMarket();
+    void loadMarket();
+    return () => request.current?.abort();
   }, [loadMarket]);
 
-  const portfolio = market?.portfolio || [];
   const assets = useMemo(() => market?.assets || [], [market?.assets]);
+  const assetsBySymbol = useMemo(() => new Map(assets.map(asset => [asset.symbol, asset])), [assets]);
+  const portfolio = useMemo(() => (market?.portfolio ?? []).map(position => {
+    const currentPrice = assetsBySymbol.get(position.symbol)?.currentPrice ?? position.currentPrice;
+    const currentValue = Math.round(position.quantity * currentPrice);
+    return { ...position, currentPrice, currentValue, gainLoss: currentValue - Math.round(position.quantity * position.avgPrice) };
+  }), [assetsBySymbol, market?.portfolio]);
+  const positionsBySymbol = useMemo(() => new Map(portfolio.map(position => [position.symbol, position])), [portfolio]);
+  const portfolioValue = portfolio.reduce((sum, position) => sum + position.currentValue, 0);
+  const changingCategory = market?.snapshotCategory !== categoryFilter;
   const filteredAssets = useMemo(() => {
+    if (changingCategory) return [];
     const queryValue = deferredQuery.trim().toLowerCase();
     return assets
       .filter((asset) => {
-        const matchesCategory = categoryFilter === 'all' || asset.category === categoryFilter;
         const matchesRisk = riskFilter === 'all' || riskBand(asset) === riskFilter;
         const haystack = `${asset.symbol} ${asset.name} ${asset.description} ${asset.category}`.toLowerCase();
-        return matchesCategory && matchesRisk && haystack.includes(queryValue);
+        return matchesRisk && haystack.includes(queryValue);
       })
       .sort((a, b) => {
         if (sortBy === 'price-desc') return Number(b.currentPrice || 0) - Number(a.currentPrice || 0);
@@ -271,24 +256,27 @@ export default function Market() {
         if (sortBy === 'name') return String(a.name || '').localeCompare(String(b.name || ''));
         return String(a.symbol || '').localeCompare(String(b.symbol || ''));
       });
-  }, [assets, categoryFilter, deferredQuery, riskFilter, sortBy]);
-  const marketCategories = ['all', ...Array.from(new Set(assets.map(asset => asset.category).filter(Boolean)))];
-  const categoryCounts = assets.reduce((acc, asset) => {
-    acc.all += 1;
-    acc[asset.category] = (acc[asset.category] || 0) + 1;
-    return acc;
-  }, { all: 0 });
+  }, [assets, changingCategory, deferredQuery, riskFilter, sortBy]);
   const totalPages = Math.max(1, Math.ceil(filteredAssets.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const pagedAssets = filteredAssets.slice((safePage - 1) * pageSize, safePage * pageSize);
   const totalGainLoss = portfolio.reduce((sum, position) => sum + Number(position.gainLoss || 0), 0);
+  const nextThreshold = market?.nextThreshold ?? market?.threshold;
+  const canPrestige = nextThreshold == null ? market?.canPrestige : market.balance >= nextThreshold;
 
   useEffect(() => {
     setPage(1);
   }, [categoryFilter, riskFilter, sortBy, deferredQuery, pageSize]);
 
-  const submitTrade = async (symbol, side) => {
-    const quantity = Math.max(1, Number(amounts[symbol]) || 1);
+  const tradeReady = market && !loading && !changingCategory;
+  const submitTrade = async (symbol, side, sellAll = false) => {
+    if (actionPending.current || request.current || !tradeReady) return;
+    const quantity = Number(amounts[symbol] ?? 1);
+    if (!sellAll && (!Number.isInteger(quantity) || quantity < 1 || quantity > 10000)) {
+      toast.error('Enter a whole quantity from 1 to 10,000.');
+      return;
+    }
+    actionPending.current = true;
     setBusy(true);
     try {
       const res = await fetch(`${API_BASE}/api/markets/${side}`, {
@@ -297,26 +285,31 @@ export default function Market() {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ symbol, quantity })
+        body: JSON.stringify(sellAll ? { symbol, sellAll: true } : { symbol, quantity })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || 'Trade failed');
+      syncBalance(data.balance);
+      soundEngine.chip();
+      const tradeQuote = data.portfolio.find(position => position.symbol === symbol)?.currentPrice;
       setMarket(prev => ({
         ...prev,
+        assets: tradeQuote == null ? prev.assets : prev.assets.map(asset => asset.symbol === symbol ? { ...asset, currentPrice: tradeQuote } : asset),
         balance: data.balance,
         portfolio: data.portfolio,
-        portfolioValue: data.portfolioValue
       }));
-      await refreshUser();
       toast.success(side === 'buy' ? 'Position added.' : 'Position sold.');
     } catch (err) {
       toast.error(err.message);
     } finally {
+      actionPending.current = false;
       setBusy(false);
     }
   };
 
   const claimDividends = async () => {
+    if (actionPending.current || request.current || !tradeReady) return;
+    actionPending.current = true;
     setBusy(true);
     try {
       const res = await fetch(`${API_BASE}/api/markets/dividends`, {
@@ -325,22 +318,26 @@ export default function Market() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || 'Failed to claim dividends');
+      syncBalance(data.balance);
+      if (data.dividendTotal > 0) soundEngine.win();
       setMarket(prev => ({
         ...prev,
         balance: data.balance,
         portfolio: data.portfolio,
         portfolioValue: data.portfolioValue
       }));
-      await refreshUser();
       toast.success(data.dividendTotal ? `Collected ${Number(data.dividendTotal || 0).toLocaleString()} in dividends.` : 'No dividends available yet.');
     } catch (err) {
       toast.error(err.message);
     } finally {
+      actionPending.current = false;
       setBusy(false);
     }
   };
 
   const prestige = async () => {
+    if (actionPending.current || request.current || !tradeReady) return;
+    actionPending.current = true;
     setBusy(true);
     try {
       const res = await fetch(`${API_BASE}/api/markets/prestige`, {
@@ -349,6 +346,11 @@ export default function Market() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || 'Prestige failed');
+      syncBalance(data.balance, {
+        prestigeLevel: data.prestigeLevel,
+        prestigeMultiplier: data.prestigeMultiplier,
+      });
+      soundEngine.win();
       setMarket(prev => ({
         ...prev,
         balance: data.balance,
@@ -361,35 +363,24 @@ export default function Market() {
         portfolio: [],
         portfolioValue: 0
       }));
-      await refreshUser();
       toast.success('Prestige complete.');
     } catch (err) {
       toast.error(err.message);
     } finally {
+      actionPending.current = false;
       setBusy(false);
     }
   };
-
-  if (loading) {
-    return (
-      <PageFrame>
-        <div className="mx-auto max-w-6xl">
-          <div className="rounded-[32px] border border-white/10 bg-white/5 p-8 backdrop-blur-xl">Loading market…</div>
-        </div>
-      </PageFrame>
-    );
-  }
 
   return (
     <PageFrame className="bg-[radial-gradient(circle_at_18%_4%,rgba(56,189,248,0.16),transparent_35%),radial-gradient(circle_at_92%_2%,rgba(16,185,129,0.11),transparent_30%),linear-gradient(180deg,#04070f_0%,#09090b_55%,#020202_100%)]">
       <div className="space-y-6">
         <PageHero
           title="Market floor"
-          description="Stocks, crypto, options, and RPS member assets move with game performance. Use filters to find the right risk profile before you trade."
           actions={
             <>
-              <StatCard label="Balance" value={(market?.balance ?? user?.balance ?? 0).toLocaleString()} tone="text-cyan-100" />
-              <StatCard label="Portfolio" value={(market?.portfolioValue ?? 0).toLocaleString()} tone="text-emerald-100" />
+              <StatCard label="Balance" value={<RollingBalance value={market?.balance ?? user?.balance} />} tone="text-cyan-100" />
+              <StatCard label="Portfolio" value={portfolioValue.toLocaleString()} tone="text-emerald-100" />
               <StatCard label="P/L" value={`${totalGainLoss >= 0 ? '+' : ''}${totalGainLoss.toLocaleString()}`} tone={totalGainLoss >= 0 ? 'text-emerald-100' : 'text-rose-100'} />
               <StatCard label="Prestige" value={`Lv ${market?.prestigeLevel ?? 0} · ${formatMultiplier(market?.prestigeMultiplier)}`} tone="text-amber-100" />
             </>
@@ -401,15 +392,17 @@ export default function Market() {
             <button
               type="button"
               onClick={loadMarket}
-              className="inline-flex items-center gap-2 rounded-full border border-white/10  px-4 py-2 text-sm text-white/85 transition "
+              disabled={busy || loading}
+              aria-label="Refresh market"
+              title="Refresh market"
+              className="inline-flex items-center rounded-full border border-white/10 px-3 py-2 text-white/85 transition enabled:hover:bg-white/10 disabled:opacity-50"
             >
-              <RefreshCcw size={16} />
-              Refresh
+              <RotateCcw size={17} />
             </button>
             <button
               type="button"
               onClick={claimDividends}
-              disabled={busy}
+              disabled={busy || !tradeReady}
               className="inline-flex items-center gap-2 rounded-full border border-emerald-400/20 bg-emerald-400/10 px-4 py-2 text-sm text-emerald-100 transition hover:bg-emerald-400/15 disabled:opacity-50"
             >
               <BadgeDollarSign size={16} />
@@ -418,14 +411,14 @@ export default function Market() {
             <button
               type="button"
               onClick={prestige}
-              disabled={busy || !market?.canPrestige}
+              disabled={busy || !tradeReady || !canPrestige}
               className="inline-flex items-center gap-2 rounded-full border border-amber-400/20 bg-amber-400/10 px-4 py-2 text-sm text-amber-100 transition hover:bg-amber-400/15 disabled:opacity-40"
             >
               <ShieldAlert size={16} />
               Prestige reset
             </button>
             <span className="inline-flex items-center rounded-full border border-white/10 bg-black/20 px-4 py-2 text-xs uppercase tracking-[0.25em] text-white/55">
-              Next prestige {Number(market?.nextThreshold ?? market?.threshold ?? 500000).toLocaleString()} · {formatMultiplier(market?.nextMultiplier)}
+              Next prestige {Number(nextThreshold ?? 500000).toLocaleString()} · {formatMultiplier(market?.nextMultiplier)}
             </span>
           </div>
           <div className="mt-4 grid gap-3 lg:grid-cols-[1fr_auto]">
@@ -436,10 +429,12 @@ export default function Market() {
               className="input px-4 py-3 outline-hidden"
             />
             <div className="flex flex-wrap gap-2">
-              {marketCategories.map((category) => (
+              {MARKET_CATEGORIES.map(([category, label]) => (
                 <button
                   key={category}
                   type="button"
+                  aria-pressed={categoryFilter === category}
+                  disabled={busy}
                   onClick={() => setCategoryFilter(category)}
                   className={`rounded-full border px-4 py-2 text-sm font-semibold capitalize transition ${
                     categoryFilter === category
@@ -447,10 +442,7 @@ export default function Market() {
                       : 'border-white/10 bg-black/20  hover:bg-white/10 hover:text-white'
                   }`}
                 >
-                  {category.replace('-', ' ')}
-                  <span className="ml-2 rounded-full bg-white/10 px-2 py-0.5 text-[11px] text-white/55">
-                    {categoryCounts[category] || 0}
-                  </span>
+                  {label}
                 </button>
               ))}
             </div>
@@ -498,15 +490,14 @@ export default function Market() {
 
         <div className="grid gap-6 xl:grid-cols-[1.55fr_0.95fr]">
           <div className="space-y-4">
-            {pagedAssets.map((asset, index) => (
-              <motion.article
+            {loading && <p role="status" className="rounded-xl border border-white/10 p-4 text-slate-200">Loading quotes…</p>}
+            {loadError && <p role="alert" className="rounded-xl border border-rose-300/20 p-4 text-rose-200">{loadError}</p>}
+            {pagedAssets.map(asset => (
+              <article
                 key={asset.symbol}
-                initial={{ opacity: 0, y: 18 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: index * 0.03 }}
-                className={`group rounded-[28px] border border-white/10 bg-gradient-to-br ${CATEGORY_TONE[asset.category] || 'from-white/10 to-white/5'} p-5 shadow-xl backdrop-blur`}
+                className={`group rounded-[28px] border border-white/10 bg-gradient-to-br ${CATEGORY_TONE[asset.category] || 'from-white/10 to-white/5'} p-5 shadow-xl`}
               >
-                <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
+                <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
                   <AssetArt asset={asset} />
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -551,21 +542,24 @@ export default function Market() {
                     </div>
                   </div>
 
-                  <div className="grid w-full gap-4 lg:w-[520px] lg:grid-cols-[1fr_220px]">
-                  <MarketChart asset={asset} />
+                  <div className="grid w-full items-start gap-3 sm:col-span-2 sm:grid-cols-[minmax(0,1fr)_13rem]">
+                  <MarketChart asset={asset} token={token} />
                   <div className="rounded-[24px] border border-white/10 bg-black/20 p-4">
-                    <label className="mb-2 block text-xs uppercase tracking-[0.3em] text-white/45">Quantity</label>
+                    <label htmlFor={`quantity-${asset.symbol}`} className="mb-2 block text-xs uppercase tracking-wider text-white/65">Shares</label>
                     <input
+                      id={`quantity-${asset.symbol}`}
                       type="number"
+                      inputMode="numeric"
                       min="1"
-                      value={amounts[asset.symbol] || 1}
+                      max="10000"
+                      value={amounts[asset.symbol] ?? 1}
                       onChange={(e) => setAmounts(prev => ({ ...prev, [asset.symbol]: e.target.value }))}
                       className="w-full rounded-2xl border border-white/10 bg-white/[0.07] px-4 py-3 text-white outline-hidden focus:border-white/20"
                     />
                     <div className="mt-3 grid grid-cols-2 gap-3">
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || !tradeReady}
                         onClick={() => submitTrade(asset.symbol, 'buy')}
                         className="rounded-2xl bg-white px-4 py-3 text-sm font-semibold text-slate-950 transition hover:opacity-90 disabled:opacity-50"
                       >
@@ -573,7 +567,7 @@ export default function Market() {
                       </button>
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || !tradeReady || (positionsBySymbol.get(asset.symbol)?.quantity ?? 0) < 1}
                         onClick={() => submitTrade(asset.symbol, 'sell')}
                         className="rounded-2xl border border-white/10 bg-white/[0.06] px-4 py-3 text-sm font-semibold text-white transition  disabled:opacity-50"
                       >
@@ -583,7 +577,7 @@ export default function Market() {
                   </div>
                   </div>
                 </div>
-              </motion.article>
+              </article>
             ))}
           </div>
 
@@ -613,6 +607,11 @@ export default function Market() {
                       <div>Dividend {formatPercent(position.dividendYield)}</div>
                       <div className={position.category === 'rps-member' ? 'text-emerald-200' : 'text-white/70'}>{position.category?.replace('-', ' ')}</div>
                     </div>
+                    <button type="button" disabled={busy || !tradeReady} onClick={() => submitTrade(position.symbol, 'sell', true)}
+                      aria-label={`Sell all ${position.symbol}`}
+                      className="mt-3 rounded-lg border border-rose-300/25 bg-rose-300/10 px-3 py-2 text-sm font-semibold text-rose-100 enabled:hover:bg-rose-300/20 disabled:opacity-50">
+                      Sell all
+                    </button>
                   </div>
                 )) : <EmptyState title="No positions yet" description="Buy a stock, crypto asset, option, or member asset to start building exposure." />}
               </div>
@@ -629,7 +628,7 @@ export default function Market() {
             </div>
           </aside>
         </div>
-        {!filteredAssets.length && (
+        {!loading && !loadError && !filteredAssets.length && (
           <EmptyState title="No assets match" description="Clear the search or switch categories." />
         )}
       </div>

@@ -16,7 +16,6 @@ const goalOptions = [
   ['minefieldPlays', 'Minefield plays'],
   ['minefieldWins', 'Minefield wins'],
   ['puzzleSolves', 'Puzzle solves'],
-  ['clickFrenzyClicks', 'Click frenzy clicks'],
   ['casinoPlays', 'Casino plays'],
   ['casinoWins', 'Casino wins'],
   ['rpsPlays', 'RPS plays'],
@@ -37,11 +36,272 @@ const effectTypeOptions = [
   ['cosmetic', 'Cosmetic'],
 ];
 
+const groupReactsUrl = `${API_BASE}/api/group-reacts/admin`;
+const cairoTime = new Intl.DateTimeFormat(undefined, {
+  timeZone: 'Africa/Cairo',
+  dateStyle: 'medium',
+  timeStyle: 'short',
+});
+const simulationActions = [
+  ['seed-demo', 'Seed Demo Group'],
+  ['burst', 'Simulate Reaction Burst'],
+  ['spam-toggle-check', 'Run Anti-Spam 250x Toggle Test'],
+  ['settle-day', 'Trigger Cairo Midnight Payout'],
+];
+
+function PayoutWinners({ winners }) {
+  if (!winners.length) return <p className="text-sm text-white/65">No winners to display.</p>;
+  return (
+    <ul className="mt-2 space-y-1 text-sm">
+      {winners.map(winner => (
+        <li key={winner.participantKey} className="flex flex-wrap justify-between gap-x-3">
+          <span>#{winner.rank} {winner.displayName}{winner.linkedUsername ? ` (@${winner.linkedUsername})` : ''} · {winner.reacts.toLocaleString()} reacts</span>
+          <span className={winner.paid ? 'text-amber-100' : 'text-white/55'}>
+            {winner.coinsAwarded.toLocaleString()} coins · {winner.paid ? 'Paid' : 'Unpaid'}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function GroupReactsConsole({ headers }) {
+  const [state, setState] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [configDraft, setConfigDraft] = useState(null);
+  const [participantDrafts, setParticipantDrafts] = useState({});
+  const [simulation, setSimulation] = useState(null);
+  const disabled = loading || busy;
+
+  const load = useCallback(async (signal) => {
+    setLoading(true);
+    setLoadError('');
+    try {
+      const { data } = await axios.get(`${groupReactsUrl}/state`, { headers, signal });
+      if (!signal?.aborted) setState(data);
+    } catch (err) {
+      if (!signal?.aborted) setLoadError(err.response?.data?.message || 'Could not load group reactions.');
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, [headers]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    load(controller.signal);
+    return () => controller.abort();
+  }, [load]);
+
+  const mutate = async (method, path, body, onSuccess) => {
+    if (disabled) return;
+    setBusy(true);
+    try {
+      const { data } = await axios[method](`${groupReactsUrl}${path}`, body, { headers });
+      await onSuccess(data);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Group reactions update failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const settings = configDraft || state?.config;
+  const editConfig = changes => setConfigDraft(prev => ({ ...(prev || state.config), ...changes }));
+
+  const saveConfig = event => {
+    event.preventDefault();
+    const { dailyPrizes, tiePolicy, stockMomentumEnabled, autoDailyBetsEnabled } = settings;
+    mutate('put', '/config', {
+      dailyPrizes: dailyPrizes.map(Number), tiePolicy, stockMomentumEnabled, autoDailyBetsEnabled,
+    }, ({ config }) => {
+      setState(prev => ({ ...prev, config }));
+      setConfigDraft(null);
+      toast.success('Daily payout settings saved');
+    });
+  };
+
+  const editParticipant = (key, changes) => setParticipantDrafts(prev => ({
+    ...prev, [key]: { ...prev[key], ...changes },
+  }));
+
+  const saveParticipant = key => {
+    const draft = participantDrafts[key];
+    if (!draft) return;
+    mutate('patch', `/participants/${encodeURIComponent(key)}`, draft, ({ participant }) => {
+      setState(prev => ({
+        ...prev,
+        participants: prev.participants.map(row => row.participantKey === key ? participant : row),
+      }));
+      setParticipantDrafts(prev => {
+        const remaining = { ...prev };
+        delete remaining[key];
+        return remaining;
+      });
+      toast.success('Participant mapping saved');
+    });
+  };
+
+  const simulate = mode => {
+    setSimulation(null);
+    mutate('post', '/simulate', mode === 'settle-day' ? { mode, force: true } : { mode }, async result => {
+      setSimulation({ mode, ...result });
+      if (mode !== 'spam-toggle-check') await load();
+    });
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-2xl font-black">Group Reacts</h2>
+        <Button type="button" disabled={disabled} onClick={() => load()} aria-label="Reload group reactions" title="Reload group reactions">
+          <RefreshCcw size={17} aria-hidden="true" />
+        </Button>
+      </div>
+      {loading && <p role="status" className="text-sm text-white/65">Loading group reactions…</p>}
+      {loadError && <p role="alert" className="text-sm text-rose-200">{loadError}</p>}
+
+      {state && (
+        <>
+          <form onSubmit={saveConfig} className="glass-card p-5">
+            <h3 className="text-xl font-black">Daily payout &amp; mode settings</h3>
+            <p className="mt-1 text-sm text-white/65">
+              Prizes settle at Cairo midnight. Last ingest {state.config.lastIngestedAt ? `${cairoTime.format(new Date(state.config.lastIngestedAt))} Cairo time` : 'has not occurred yet'}.
+            </p>
+            <fieldset disabled={disabled} className="mt-4 space-y-4">
+              <div className="grid gap-3 sm:grid-cols-4">
+                {[0, 1, 2].map(index => (
+                  <label key={index} className="text-sm">
+                    #{index + 1} prize (coins)
+                    <input
+                      type="number" min="0" max="100000" step="1" required
+                      className="input mt-1 px-3 py-2"
+                      value={settings.dailyPrizes[index] ?? 0}
+                      onChange={event => {
+                        const prizes = Array.from({ length: Math.max(3, settings.dailyPrizes.length) }, (_, i) => settings.dailyPrizes[i] ?? 0);
+                        prizes[index] = event.target.value;
+                        editConfig({ dailyPrizes: prizes });
+                      }}
+                    />
+                  </label>
+                ))}
+                <div className="text-sm">
+                  <label htmlFor="group-reacts-tie-policy">Tie policy</label>
+                  <select id="group-reacts-tie-policy" className="select mt-1 px-3 py-2" value={settings.tiePolicy} onChange={event => editConfig({ tiePolicy: event.target.value })}>
+                    <option value="split">Split pot evenly</option>
+                    <option value="full">Full prize each</option>
+                  </select>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-4 text-sm">
+                <label className="flex items-center gap-2"><input type="checkbox" checked={settings.stockMomentumEnabled} onChange={event => editConfig({ stockMomentumEnabled: event.target.checked })} />Member Stock Momentum</label>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={settings.autoDailyBetsEnabled} onChange={event => editConfig({ autoDailyBetsEnabled: event.target.checked })} />Auto-Daily Group Bets</label>
+              </div>
+              <Button type="submit" disabled={!configDraft || disabled}>Save settings</Button>
+            </fieldset>
+          </form>
+
+          <section className="glass-card p-5">
+            <h3 className="text-xl font-black">Participant mapping</h3>
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full min-w-[790px] text-sm">
+                <thead>
+                  <tr>
+                    <th scope="col">WhatsApp name hint</th><th scope="col">Today</th><th scope="col">All time</th>
+                    <th scope="col">Display name</th><th scope="col">Linked RPS user</th><th scope="col">Linked member stock</th>
+                    <th scope="col">Visible</th><th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {state.participants.map(participant => {
+                    const key = participant.participantKey;
+                    const draft = participantDrafts[key];
+                    const row = { ...participant, ...draft };
+                    const name = participant.pushNameHint || key;
+                    return (
+                      <tr key={key}>
+                        <th scope="row" className="text-left font-medium">{name}</th>
+                        <td>{participant.todayReacts.toLocaleString()}</td>
+                        <td>{participant.allTimeReacts.toLocaleString()}</td>
+                        <td><input aria-label={`Display name for ${name}`} className="input min-w-32 px-2 py-1.5" maxLength={120} value={row.displayName} disabled={disabled} onChange={event => editParticipant(key, { displayName: event.target.value })} /></td>
+                        <td>
+                          <select aria-label={`Linked RPS user for ${name}`} className="select min-w-32 px-2 py-1.5" value={row.linkedUserId || ''} disabled={disabled} onChange={event => editParticipant(key, { linkedUserId: event.target.value || null })}>
+                            <option value="">Unlinked</option>
+                            {row.linkedUserId && !state.users.some(user => user._id === row.linkedUserId) && <option value={row.linkedUserId}>Unlisted user</option>}
+                            {state.users.map(user => <option key={user._id} value={user._id}>{user.username}</option>)}
+                          </select>
+                        </td>
+                        <td>
+                          <select aria-label={`Linked member stock for ${name}`} className="select min-w-32 px-2 py-1.5" value={row.linkedMemberSlug} disabled={disabled} onChange={event => editParticipant(key, { linkedMemberSlug: event.target.value })}>
+                            <option value="">Unlinked</option>
+                            {row.linkedMemberSlug && !state.memberSlugs.includes(row.linkedMemberSlug) && <option value={row.linkedMemberSlug}>{row.linkedMemberSlug}</option>}
+                            {state.memberSlugs.map(slug => <option key={slug} value={slug}>{slug}</option>)}
+                          </select>
+                        </td>
+                        <td><input type="checkbox" aria-label={`Visible for ${name}`} checked={row.visible} disabled={disabled} onChange={event => editParticipant(key, { visible: event.target.checked })} /></td>
+                        <td><Button type="button" aria-label={`Save ${name}`} disabled={!draft || disabled} onClick={() => saveParticipant(key)}>Save</Button></td>
+                      </tr>
+                    );
+                  })}
+                  {!state.participants.length && <tr><td colSpan={8} className="py-4 text-white/65">No discovered participants.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="glass-card p-5">
+            <h3 className="text-xl font-black">Fake-event simulator</h3>
+            <p className="mt-1 text-sm text-white/65">A reaction burst updates visible participants. A forced payout settles the current Cairo date and credits eligible linked accounts.</p>
+            <div className="mt-4 flex flex-wrap gap-2">
+              {simulationActions.map(([mode, label]) => (
+                <Button key={mode} type="button" disabled={disabled} onClick={() => simulate(mode)}>{label}</Button>
+              ))}
+            </div>
+            {simulation && (
+              <div role="status" className={`mt-4 rounded-2xl border p-3 text-sm ${simulation.passed === false ? 'border-rose-300/25 bg-rose-300/10 text-rose-100' : 'border-cyan-300/25 bg-cyan-300/10 text-cyan-100'}`}>
+                {simulation.mode === 'spam-toggle-check' && (
+                  <strong>Anti-spam test {simulation.passed ? 'passed' : 'failed'} · {simulation.togglesSimulated} toggles · Net reaction count {simulation.netDelta}</strong>
+                )}
+                {simulation.mode === 'seed-demo' && <strong>{simulation.participantsIngested} demo participants ingested for {simulation.dateKey}.</strong>}
+                {simulation.mode === 'burst' && <strong>{simulation.reactionsSimulated} reactions simulated across {simulation.participantsIngested} participants.</strong>}
+                {simulation.payout && (
+                  <>
+                    <strong>{simulation.payout.dateKey} payout · {simulation.payout.totalAwarded.toLocaleString()} coins awarded</strong>
+                    <PayoutWinners winners={simulation.payout.winners.filter(winner => winner.paid)} />
+                  </>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section className="glass-card p-5">
+            <h3 className="text-xl font-black">Recent daily payouts</h3>
+            <ul className="mt-4 space-y-3">
+              {state.recentPayouts.map(payout => (
+                <li key={payout.dateKey} className="rounded-2xl border border-white/10 bg-black/20 p-3">
+                  <div className="flex flex-wrap justify-between gap-2">
+                    <strong>{payout.dateKey} · {payout.totalAwarded.toLocaleString()} coins awarded</strong>
+                    {payout.settledAt && <span className="text-sm text-white/65">{cairoTime.format(new Date(payout.settledAt))} Cairo time</span>}
+                  </div>
+                  <PayoutWinners winners={payout.winners} />
+                </li>
+              ))}
+              {!state.recentPayouts.length && <li className="text-sm text-white/65">No daily payouts yet.</li>}
+            </ul>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function AdminPanel() {
   const { token, user } = useAuth();
   const isGlobalAdmin = user?.role === 'global-admin';
   const isAdmin = user?.role === 'admin' || isGlobalAdmin;
   const isGameMaster = user?.role === 'game-master';
+  const isStaff = isAdmin || isGameMaster;
   const headers = useMemo(() => ({
     Authorization: `Bearer ${token}`,
     'Content-Type': 'application/json'
@@ -93,6 +353,8 @@ export default function AdminPanel() {
   const [activeTab, setActiveTab] = useState('requests');
   const [health, setHealth] = useState(null);
   const [loadingHealth, setLoadingHealth] = useState(false);
+  const [recalibrating, setRecalibrating] = useState(false);
+  const [normalizedBots, setNormalizedBots] = useState(null);
   const roleOptions = isGlobalAdmin
     ? [['user', 'User'], ['game-master', 'Game master'], ['admin', 'Admin'], ['global-admin', 'Global admin']]
     : [['user', 'User'], ['game-master', 'Game master']];
@@ -101,6 +363,7 @@ export default function AdminPanel() {
     ...(isAdmin ? [['health', 'Health'], ['users', 'Users']] : []),
     ['requests', 'Requests'],
     ['bets', 'Bets'],
+    ...(isStaff ? [['group-reacts', 'Group Reacts']] : []),
     ['tasks', 'Tasks'],
     ['achievements', 'Achievements'],
     ['store', 'Store'],
@@ -185,6 +448,20 @@ export default function AdminPanel() {
       setLoadingHealth(false);
     }
   }, [headers]);
+
+  const recalibrateBots = async () => {
+    if (!isAdmin || recalibrating) return;
+    setRecalibrating(true);
+    setNormalizedBots(null);
+    try {
+      const { data } = await axios.post(`${API_BASE}/api/admin/bots/recalibrate`, {}, { headers });
+      setNormalizedBots(data.updatedCount);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Could not recalibrate economy bots.');
+    } finally {
+      setRecalibrating(false);
+    }
+  };
 
   useEffect(() => {
     if (!token) return;
@@ -418,11 +695,12 @@ export default function AdminPanel() {
           </div>
         </header>
 
-        <nav className="grid gap-2 rounded-[28px] border border-white/10 bg-white/[0.05] p-2 backdrop-blur-xl sm:grid-cols-3 lg:grid-cols-8">
+        <nav aria-label="Admin console" className="grid grid-cols-2 gap-2 rounded-[28px] border border-white/10 bg-white/[0.05] p-2 sm:grid-cols-3 lg:grid-cols-9">
           {tabOptions.map(([id, label]) => (
             <button
               key={id}
               type="button"
+              aria-pressed={activeTab === id}
               onClick={() => setActiveTab(id)}
               className={`rounded-2xl px-3 py-2 text-sm font-semibold transition ${activeTab === id ? 'bg-white/15 text-white shadow-lg shadow-black/10' : 'text-white/55  hover:text-white'}`}
             >
@@ -431,7 +709,9 @@ export default function AdminPanel() {
           ))}
         </nav>
 
-        {activeTab === 'health' && (
+        {activeTab === 'group-reacts' && isStaff && <GroupReactsConsole headers={headers} />}
+
+        {activeTab === 'health' && isAdmin && (
         <section className="rounded-[28px] border border-white/10 bg-white/[0.05] p-6 backdrop-blur-xl">
           <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
             <div>
@@ -452,11 +732,19 @@ export default function AdminPanel() {
               type="button"
               onClick={fetchHealth}
               disabled={loadingHealth}
+              aria-label="Reload system health"
+              title="Reload system health"
               className="btn-secondary px-4 py-3"
             >
-              <RefreshCcw className={`mr-2 h-4 w-4 ${loadingHealth ? 'animate-spin' : ''}`} />
-              Refresh
+              <RefreshCcw className={`h-4 w-4 ${loadingHealth ? 'animate-spin' : ''}`} aria-hidden="true" />
             </button>
+          </div>
+
+          <div className="mb-5 flex flex-wrap items-center gap-3 rounded-[24px] border border-white/10 bg-black/20 p-4">
+            <Button type="button" disabled={recalibrating} onClick={recalibrateBots}>
+              {recalibrating ? 'Recalibrating…' : 'Recalibrate Economy Bots'}
+            </Button>
+            {normalizedBots != null && <p role="status" className="text-sm text-emerald-100">{normalizedBots.toLocaleString()} inflated {normalizedBots === 1 ? 'bot' : 'bots'} normalized.</p>}
           </div>
 
           <div className="mb-5 rounded-[24px] border border-white/10 bg-black/20 p-4">
@@ -473,23 +761,23 @@ export default function AdminPanel() {
             </div>
           </div>
 
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {Object.entries(health?.checks || {}).map(([key, check]) => (
               <div key={key} className={`rounded-[24px] border p-4 ${check.ok ? 'border-emerald-300/20 ' : 'border-amber-300/20 '}`}>
                 <div className="flex items-start justify-between gap-3">
-                  <div>
+                  <div className="min-w-0 wrap-anywhere">
                     <div className="text-xs uppercase tracking-[0.24em] ">{key.replace(/([A-Z])/g, ' $1')}</div>
                     <div className="mt-1 text-lg font-black capitalize">{check.status?.replace('_', ' ') || (check.ok ? 'Healthy' : 'Needs attention')}</div>
                   </div>
-                  {check.ok ? <CheckCircle2 className="h-5 w-5 text-emerald-200" /> : <AlertTriangle className="h-5 w-5 text-amber-200" />}
+                  {check.ok ? <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-200" /> : <AlertTriangle className="h-5 w-5 shrink-0 text-amber-200" />}
                 </div>
                 <div className="mt-3 space-y-1 text-sm text-white/60">
                   {Object.entries(check)
                     .filter(([field]) => !['ok', 'status'].includes(field))
                     .map(([field, value]) => (
                       <div key={field} className="flex justify-between gap-3 border-t  pt-1">
-                        <span className="capitalize ">{field.replace(/([A-Z])/g, ' $1')}</span>
-                        <span className="max-w-[60%] truncate text-right">{String(value)}</span>
+                        <span className="min-w-0 wrap-anywhere capitalize">{field.replace(/([A-Z])/g, ' $1')}</span>
+                        <span className="min-w-0 max-w-[60%] wrap-anywhere text-right">{String(value)}</span>
                       </div>
                     ))}
                 </div>
@@ -503,7 +791,9 @@ export default function AdminPanel() {
         <section className="rounded-[28px] border border-white/10 bg-white/[0.05] p-6 backdrop-blur-xl">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-xl font-semibold text-purple-300">Bet requests</h2>
-            <button onClick={fetchRequests} className="rounded-sm bg-white/10 px-3 py-1 text-sm hover:bg-white/20">Refresh</button>
+            <Button type="button" onClick={fetchRequests} aria-label="Reload bet requests" title="Reload bet requests">
+              <RefreshCcw size={17} aria-hidden="true" />
+            </Button>
           </div>
           <div className="overflow-x-auto">
             <table>
@@ -727,8 +1017,8 @@ export default function AdminPanel() {
             <h2 className="text-xl font-semibold text-pink-300">Admin logs</h2>
             <div className="flex gap-2">
               {showLogs && (
-                <Button variant="outline" onClick={fetchLogs} disabled={loadingLogs} className="flex items-center gap-2">
-                  <RefreshCcw className={loadingLogs ? "animate-spin" : ""} /> Refresh
+                <Button variant="outline" onClick={fetchLogs} disabled={loadingLogs} aria-label="Reload activity logs" title="Reload activity logs">
+                  <RefreshCcw size={17} className={loadingLogs ? 'animate-spin' : ''} aria-hidden="true" />
                 </Button>
               )}
               <button onClick={() => setShowLogs(!showLogs)} className="bg-pink-600 hover:bg-pink-700 py-2 px-4 rounded-md font-bold text-sm">

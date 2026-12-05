@@ -4,6 +4,7 @@ const { authenticate, authorize } = require("../middleware/auth");
 const adminController = require("../controllers/adminController");
 
 router.get("/health", authenticate, authorize("admin"), adminController.health);
+router.post("/bots/recalibrate", authenticate, authorize("admin"), adminController.recalibrateBots);
 
 router.patch(
   "/status/:type/:identifier",

@@ -7,7 +7,7 @@ const rules = [
   {
     icon: Clock3,
     title: 'Start with games',
-    text: 'Play RPS, casino games, puzzle rush, and pet mini-games to build your balance and unlock progress.'
+    text: 'Play RPS duels, casino rounds, Minefield, and visual puzzles to build your balance.'
   },
   {
     icon: Award,
@@ -22,7 +22,7 @@ const rules = [
   {
     icon: Trophy,
     title: 'Grow your profile',
-    text: 'Use your winnings to buy items, collect badges, raise critters, and climb the leaderboards.'
+    text: 'Use your winnings to buy Member Stock, collect cards, and climb the leaderboards.'
   },
   {
     icon: ShieldCheck,

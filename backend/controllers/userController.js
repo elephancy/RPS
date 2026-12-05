@@ -1,5 +1,5 @@
 const User = require('../models/User');
-const UserInventory = require('../models/UserInventory');
+const UserHistory = require('../models/UserHistory');
 const bcrypt = require('bcryptjs');
 const mongoose = require('mongoose');
 const checkAndAwardBadges = require('../utils/checkAndAwardBadges');
@@ -7,36 +7,165 @@ const checkAndAwardAchievements = require('../utils/checkAndAwardAchievements');
 const { publicUploadUrl } = require('../utils/uploadStorage');
 const generateToken = require('../utils/authToken');
 
-exports.getMe = async (req, res) => {
+const ActivityFeed = require('../models/ActivityFeed');
+const GameProgress = require('../models/GameProgress');
+const MarketAsset = require('../models/MarketAsset');
+const Task = require('../models/Task');
+const jwt = require('jsonwebtoken');
+const progressStats = require('../utils/progressStats');
+const recordActivity = require('../utils/recordActivity');
+const { countReadySpinners } = require('./gameController');
+const { pruneExpiredEffects } = require('../utils/applyEffects');
+
+const BAILOUT_AMOUNT = 250;
+const BAILOUT_THRESHOLD = 50;
+const BAILOUT_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+
+async function getNetWorth(user, session = null) {
+  const balance = user.balance || 0;
+  if (balance >= BAILOUT_THRESHOLD || !user.portfolio?.length) return balance;
+
+  const assets = await MarketAsset.find({ symbol: { $in: user.portfolio.map(({ symbol }) => symbol) } })
+    .select('symbol currentPrice')
+    .session(session)
+    .lean();
+  const prices = new Map(assets.map(({ symbol, currentPrice }) => [symbol, currentPrice]));
+  return user.portfolio.reduce(
+    (total, { symbol, quantity }) => total + quantity * (prices.get(symbol) || 0),
+    balance
+  );
+}
+
+function nextBailoutAt(user) {
+  return user.lastBailoutAt && new Date(user.lastBailoutAt.getTime() + BAILOUT_COOLDOWN_MS);
+}
+
+async function getFeedUser(authorization) {
+  const token = authorization?.match(/^Bearer (\S+)$/i)?.[1];
+  if (!token) return null;
+
+  let decoded;
   try {
-    const user = await User.findById(req.user.id).select('username balance profileImage');
-    if (!user) return res.status(404).json({ error: 'User not found' });
+    decoded = jwt.verify(token, process.env.JWT_SECRET);
+  } catch {
+    return null;
+  }
 
-    const inv = await UserInventory.findOneAndUpdate(
-      { userId: req.user.id },
-      {},
-      { upsert: true, new: true }
-    );
+  if (!mongoose.isObjectIdOrHexString(decoded?.id)) return null;
+  const user = await User.findById(decoded.id).select('+tokenVersion');
+  if (!user || (user.status && user.status !== 'active')) return null;
+  if (Number(decoded.tokenVersion || 0) !== Number(user.tokenVersion || 0)) return null;
+  return user;
+}
 
+exports.claimBailout = async (req, res) => {
+  try {
+    const result = await mongoose.connection.transaction(async (session) => {
+      const now = new Date();
+      const user = await User.findById(req.user.id).session(session);
+      if (!user) return { status: 404, body: { message: 'User not found' } };
+
+      const availableAt = nextBailoutAt(user);
+      if (availableAt > now) {
+        return {
+          status: 429,
+          body: { message: 'Bailout is on cooldown.', nextBailoutAt: availableAt },
+        };
+      }
+
+      if (await getNetWorth(user, session) >= BAILOUT_THRESHOLD) {
+        return {
+          status: 400,
+          body: { message: 'Bailout is only available when your net worth is under 50 coins.' },
+        };
+      }
+
+      user.balance += BAILOUT_AMOUNT;
+      user.lastBailoutAt = now;
+      await user.save({ session });
+      return {
+        status: 200,
+        user,
+        body: { credited: BAILOUT_AMOUNT, balance: user.balance, nextBailoutAt: nextBailoutAt(user) },
+      };
+    });
+
+    if (result.user) {
+      await recordActivity({
+        type: 'bailout',
+        actor: result.user.username,
+        isBot: result.user.isBot,
+        title: 'Broke Bailout claimed',
+        amount: BAILOUT_AMOUNT,
+      });
+    }
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error('Bailout error:', err);
+    return res.status(500).json({ message: 'Failed to claim bailout' });
+  }
+};
+
+exports.getFeed = async (req, res) => {
+  try {
+    res.vary('Authorization');
+    const [items, user] = await Promise.all([
+      ActivityFeed.find().sort({ createdAt: -1, _id: -1 }).limit(25).lean(),
+      getFeedUser(req.headers.authorization),
+    ]);
+    if (!user) return res.json({ items });
+
+    res.set('Cache-Control', 'private, no-store');
     const now = Date.now();
-    const last = inv.lastPassiveClaim?.getTime() || 0;
-    const nextClaim = last + 15 * 60 * 1000; // 15 min cooldown
+    const [progress, tasks, netWorth] = await Promise.all([
+      GameProgress.findOne({ user: user._id }).select('cooldowns').lean(),
+      Task.find({
+        completedBy: { $ne: user._id },
+        goalType: { $ne: 'clickFrenzyClicks' },
+        $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date(now) } }],
+      }).select('goalType goalAmount').lean(),
+      getNetWorth(user),
+    ]);
 
-    res.json({
-      username: user.username,
-      balance: user.balance,
-      profileImage: user.profileImage,
-      resources: {
-        coins: inv.resources.coins,
-        food: Object.fromEntries(inv.resources.food),
-        toys: Object.fromEntries(inv.resources.toys),
-        shards: inv.shards,
-        nextClaim: Math.max(0, nextClaim - now),
+    const stats = progressStats(user);
+    return res.json({
+      items,
+      badges: {
+        readySpinners: countReadySpinners(progress?.cooldowns, now),
+        readyTasks: tasks.filter(({ goalType, goalAmount }) => stats[goalType] >= goalAmount).length,
+        canBailout: netWorth < BAILOUT_THRESHOLD && !(nextBailoutAt(user) > now),
       },
     });
   } catch (err) {
+    console.error('Activity feed error:', err);
+    return res.status(500).json({ message: 'Failed to load activity feed' });
+  }
+};
+
+exports.getMe = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id)
+      .select('username balance profileImage onboardingCompleted starterPackClaimed');
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    const { username, balance, profileImage, onboardingCompleted, starterPackClaimed } = user;
+    return res.json({ username, balance, profileImage, onboardingCompleted, starterPackClaimed });
+  } catch (err) {
     console.error('getMe error:', err);
-    res.status(500).json({ error: 'Failed to fetch user info.' });
+    return res.status(500).json({ error: 'Failed to fetch user info.' });
+  }
+};
+
+exports.completeOnboarding = async (req, res) => {
+  try {
+    const user = await User.findByIdAndUpdate(req.user.id, { $set: { onboardingCompleted: true } }, {
+      returnDocument: 'after',
+      projection: 'balance',
+    });
+    if (!user) return res.status(404).json({ message: 'User not found' });
+    return res.json({ onboardingCompleted: true, balance: user.balance });
+  } catch (err) {
+    console.error('Onboarding error:', err);
+    return res.status(500).json({ message: 'Failed to complete onboarding' });
   }
 };
 
@@ -74,7 +203,7 @@ exports.updateUser = async (req, res) => {
       updates.profileImage = publicUploadUrl(req.file);
     }
 
-    const updatedUser = await User.findByIdAndUpdate(userId, updates, { new: true }).select(
+    const updatedUser = await User.findByIdAndUpdate(userId, updates, { returnDocument: 'after' }).select(
       '-password +tokenVersion'
     );
     const userData = updatedUser.toObject();
@@ -96,10 +225,7 @@ exports.deleteUser = async (req, res) => {
   const match = await bcrypt.compare(password, user.password);
   if (!match) return res.status(400).json({ message: 'Incorrect password' });
 
-  await Promise.all([
-    User.findByIdAndDelete(req.user.id),
-    UserInventory.deleteOne({ userId: req.user.id }),
-  ]);
+  await User.findByIdAndDelete(req.user.id);
   res.json({ message: 'Account deleted' });
 };
 
@@ -132,68 +258,47 @@ exports.getLeaderboard = async (req, res) => {
 };
 
 exports.sendMoney = async (req, res) => {
-  let session;
   try {
     const { recipientUsername, amount } = req.body;
     const senderId = req.user.id;
     const numericAmount = Math.floor(Number(amount));
-
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({ message: 'Invalid amount' });
+    if (typeof recipientUsername !== 'string' || !recipientUsername.trim()) {
+      return res.status(400).json({ message: 'Recipient username is required' });
     }
-
-    const recipient = await User.findOne({ username: recipientUsername });
-
-    if (!recipient) return res.status(404).json({ message: 'User not found' });
-    if (String(recipient._id) === String(senderId)) {
-      return res.status(400).json({ message: 'Cannot send coins to yourself' });
+    if (!Number.isSafeInteger(numericAmount) || numericAmount < 2) {
+      return res.status(400).json({ message: 'Send at least 2 coins so the recipient receives at least 1 coin after fees.' });
     }
-
-    session = await mongoose.startSession();
-    session.startTransaction();
 
     const netAmount = Math.floor(0.95 * numericAmount);
-    const senderDebit = await User.updateOne(
-      { _id: senderId, balance: { $gte: numericAmount } },
-      {
-        $inc: { balance: -numericAmount },
-        $push: {
-          transactionHistory: {
-            type: 'send',
-            amount: numericAmount,
-            to: recipient._id,
-          },
-        },
-      },
-      { session }
-    );
+    const sender = await mongoose.connection.transaction(async session => {
+      const recipient = await User.findOne({ username: recipientUsername.trim() }).session(session);
+      if (!recipient) throw Object.assign(new Error('User not found'), { status: 404 });
+      if (String(recipient._id) === String(senderId)) {
+        throw Object.assign(new Error('Cannot send coins to yourself'), { status: 400 });
+      }
 
-    if (senderDebit.modifiedCount !== 1)
-      return res.status(400).json({ message: 'Insufficient funds' });
+      const debit = await User.findOneAndUpdate(
+        { _id: senderId, balance: { $gte: numericAmount } },
+        { $inc: { balance: -numericAmount } },
+        { session, returnDocument: 'after', projection: 'balance' }
+      );
+      if (!debit) throw Object.assign(new Error('Insufficient funds'), { status: 400 });
+      const credit = await User.updateOne({ _id: recipient._id }, { $inc: { balance: netAmount } }, { session });
+      if (credit.modifiedCount !== 1) {
+        throw Object.assign(new Error('Recipient no longer exists'), { status: 404 });
+      }
 
-    await User.updateOne(
-      { _id: recipient._id },
-      {
-        $inc: { balance: netAmount },
-        $push: {
-          transactionHistory: {
-            type: 'receive',
-            amount: numericAmount,
-            from: senderId,
-          },
-        },
-      },
-      { session }
-    );
-    await session.commitTransaction();
+      await UserHistory.create([
+        { user: senderId, kind: 'transfer', payload: { type: 'send', amount: numericAmount, to: recipient._id } },
+        { user: recipient._id, kind: 'transfer', payload: { type: 'receive', amount: netAmount, from: debit._id } },
+      ], { session, ordered: true });
+      return debit;
+    });
 
-    const sender = await User.findById(senderId).lean();
-    res.json({ newBalance: sender.balance });
+    return res.json({ newBalance: sender.balance, received: netAmount });
   } catch (err) {
-    if (session) await session.abortTransaction();
-    res.status(500).json({ message: 'Transfer failed' });
-  } finally {
-    if (session) session.endSession();
+    if (!err.status) console.error('Transfer error:', err);
+    return res.status(err.status || 500).json({ message: err.status ? err.message : 'Transfer failed' });
   }
 };
 
@@ -268,17 +373,22 @@ exports.getStats = async (req, res) => {
       currentBets: user.currentBets || [],
       profileImage: user.profileImage,
       inventory,
-      activeEffects: user.activeEffects || [],
+      activeEffects: pruneExpiredEffects(user),
       minefieldPlays: user.minefieldPlays,
       minefieldWins: user.minefieldWins,
       puzzleSolves: user.puzzleSolves,
       rpsPlays: user.rpsPlays,
       rpsWins: user.rpsWins,
-      clickFrenzyClicks: user.clickFrenzyClicks,
+      onboardingCompleted: user.onboardingCompleted ?? false,
+      starterPackClaimed: user.starterPackClaimed ?? false,
+      puzzleStreak: user.puzzleStreak ?? 0,
+      bestPuzzleStreak: user.bestPuzzleStreak ?? 0,
       casinoPlays: user.casinoPlays,
       casinoWins: user.casinoWins,
       slotsPlays: user.slotsPlays,
       slotsWins: user.slotsWins,
+      winStreak: user.winStreak || 0,
+      bestWinStreak: user.bestWinStreak || 0,
     };
 
     res.json({ userId: req.user.id, ...stats });

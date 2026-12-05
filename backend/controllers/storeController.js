@@ -1,5 +1,8 @@
 const StoreItem = require("../models/StoreItem");
 const User = require("../models/User");
+const UserHistory = require('../models/UserHistory');
+const { reservedQuantities } = require('./tradeController');
+const { pruneExpiredEffects } = require('../utils/applyEffects');
 const checkAndAwardBadges = require('../utils/checkAndAwardBadges');
 const checkAndAwardAchievements = require('../utils/checkAndAwardAchievements');
 const Log = require("../models/Log");
@@ -41,13 +44,13 @@ exports.getUserStoreInfo = async (req, res) => {
       path: 'purchaseHistory.item',
       select: 'name emoji image description price'
     })
-    .lean();;
+    .lean();
 
     if (!user) return res.status(404).json({ message: "User not found" });
 
     const balance = user.balance || 0;
     const inventory = (user.inventory||[]).map(({ item, quantity }) => ({ item, quantity }));
-    const purchaseHistory = user.purchaseHistory || [];
+    const purchaseHistory = user.purchaseHistory?.slice(-25) || [];
 
     res.status(200).json({
       balance,
@@ -104,48 +107,60 @@ exports.getStoreItems = async (req, res) => {
 };
 
 exports.purchaseItem = async (req, res) => {
-  let session = await mongoose.startSession();
   try {
-    session.startTransaction();
+    const { user, item } = await mongoose.connection.transaction(async session => {
+      const user = await User.findById(req.user.id).session(session);
+      const item = await StoreItem.findById(req.body.itemId).session(session);
+      if (!user || !item) throw Object.assign(new Error('User or item not found'), { status: 404 });
+      if (item.stock < 1) throw Object.assign(new Error('Out of stock'), { status: 400 });
+      if (user.balance < item.price) throw Object.assign(new Error('Insufficient funds'), { status: 400 });
 
-    const user = await User.findById(req.user.id).session(session);
-    const item = await StoreItem.findById(req.body.itemId).session(session);
-    
-    if (!item)             throw Object.assign(new Error("Item not found"), { status: 404 });
-    if (item.stock < 1)    throw Object.assign(new Error("Out of stock"),  { status: 400 });
-    if (user.balance < item.price) throw Object.assign(new Error("Insufficient funds"), { status: 400 });
+      user.$inc('balance', -item.price);
+      item.$inc('stock', -1);
+      const entry = user.inventory.find(e => e.item?.equals(item._id));
+      if (entry) entry.quantity += 1;
+      else user.inventory.push({ item: item._id, quantity: 1 });
 
-    user.balance        -= item.price;
-    item.stock          -= 1;
+      const purchasedAt = new Date();
+      user.purchaseHistory = [...user.purchaseHistory, { item: item._id, purchasedAt }].slice(-25);
+      user.$inc('storePurchases', 1);
 
-    const entry = user.inventory.find(e => e.item.equals(item._id));
-    if (entry) entry.quantity += 1;
-    else       user.inventory.push({ item: item._id, quantity: 1 });
+      await user.save({ session });
+      await item.save({ session });
+      await UserHistory.create([{
+        user: user._id,
+        kind: 'purchase',
+        payload: { item: item._id, name: item.name, price: item.price, purchasedAt },
+        createdAt: purchasedAt,
+      }], { session });
+      await user.populate({
+        path: 'inventory.item',
+        select: 'name emoji image description price effect effectType effectValue consumable duration',
+        options: { session },
+      });
+      await user.populate({
+        path: 'purchaseHistory.item',
+        select: 'name emoji image description price',
+        options: { session },
+      });
+      return { user, item };
+    });
 
-    user.purchaseHistory.push({ item: item._id });
-    user.storePurchases += 1;
-
-    await user.save({ session });
-    await item.save({ session });
-
-    await checkAndAwardBadges(user._id, "storePurchases", user.storePurchases, session);
-    await checkAndAwardAchievements(user._id, "storePurchases", user.storePurchases, session);
-    await session.commitTransaction();
-    session.endSession();
-
-    const populated = await User.findById(user._id)
-      .populate({
-        path: 'inventory',
-        populate: { path: 'item', model: 'StoreItem',
-                    select: 'name emoji image description price effect effectType effectValue consumable duration' }
-      })
-      .populate({ path: 'purchaseHistory.item',
-                  select: 'name emoji image description price' });
-
+    const awards = await Promise.allSettled([checkAndAwardBadges(user._id), checkAndAwardAchievements(user._id)]);
+    for (const award of awards) {
+      if (award.status === 'rejected') console.error('Post-purchase award error:', award.reason);
+    }
+    let balance = user.balance;
+    try {
+      const latest = await User.findById(user._id).select('balance').lean();
+      balance = latest?.balance ?? balance;
+    } catch (error) {
+      console.error('Post-purchase balance read failed:', error);
+    }
     return res.json({
-      balance: populated.balance,
-      inventory: populated.inventory.map(({ item, quantity }) => ({ item, quantity })),
-      purchaseHistory: populated.purchaseHistory,
+      balance,
+      inventory: user.inventory.map(({ item, quantity }) => ({ item, quantity })),
+      purchaseHistory: user.purchaseHistory,
       purchasedItem: {
         _id: item._id,
         name: item.name,
@@ -161,9 +176,6 @@ exports.purchaseItem = async (req, res) => {
     });
 
   } catch (err) {
-    await session.abortTransaction();
-    session.endSession();
-
     console.error("Purchase error:", err);
     return res
       .status(err.status || 400)
@@ -190,13 +202,17 @@ exports.consumeItem = async (req, res) => {
     }
 
     const invEntry = user.inventory.find(e =>
-      e.item._id.equals(req.params.itemId) && e.quantity > 0
+      e.item?._id.equals(req.params.itemId) && e.quantity > 0
     );
     if (!invEntry) {
       throw Object.assign(new Error('Item not in inventory'), { status: 404 });
     }
 
     const item = invEntry.item;
+    const reserved = await reservedQuantities(user._id, { session });
+    if (invEntry.quantity <= (reserved.get(String(item._id)) || 0)) {
+      throw Object.assign(new Error('This item is reserved for an active trade'), { status: 409 });
+    }
     if (!item.effectType) {
       throw Object.assign(new Error('This item cannot be used directly'), { status: 400 });
     }
@@ -204,7 +220,7 @@ exports.consumeItem = async (req, res) => {
     invEntry.quantity -= 1;
     if (invEntry.quantity <= 0) {
       user.inventory = user.inventory.filter(e =>
-        !e.item._id.equals(item._id)
+        !e.item?._id.equals(item._id)
       );
     }
 
@@ -218,6 +234,7 @@ exports.consumeItem = async (req, res) => {
                    ? new Date(Date.now() + item.duration * 1000)
                    : null
     };
+    pruneExpiredEffects(user);
     user.activeEffects.push(buff);
 
     await user.save({ session });

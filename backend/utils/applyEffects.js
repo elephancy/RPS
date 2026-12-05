@@ -1,42 +1,33 @@
+function pruneExpiredEffects(user, now = Date.now()) {
+  const current = user.activeEffects || [];
+  const active = current.filter(effect => !effect.expiresAt || new Date(effect.expiresAt).getTime() > now);
+  if (active.length !== current.length) user.activeEffects = active;
+  return user.activeEffects || active;
+}
 
 function getUserBuffs(user, types) {
-  const buffs = [];
-
-  if (Array.isArray(user.activeEffects)) {
-    for (let e of user.activeEffects) {
-      if (
-        types.includes(e.effectType) &&
-        (!e.expiresAt || e.expiresAt > Date.now())
-      ) {
-        buffs.push({
-          effectType:  e.effectType,
-          effectValue: Number(e.effectValue) || 0,
-          expiresAt:   e.expiresAt || null
-        });
-      }
-    }
-  }
-
-  return buffs;
+  return pruneExpiredEffects(user)
+    .filter(effect => types.includes(effect.effectType))
+    .map(effect => ({
+      effectType: effect.effectType,
+      effectValue: Number(effect.effectValue) || 0,
+      expiresAt: effect.expiresAt || null,
+    }));
 }
 
+function takeOneShot(user, types) {
+  const before = user.activeEffects?.length;
+  const active = pruneExpiredEffects(user);
+  // The game uses the combined matching buffs, so every applied one-shot expires together.
+  const remaining = active.filter(effect => effect.consumable === false || !types.includes(effect.effectType));
+  if (remaining.length !== active.length) user.activeEffects = remaining;
+  return before !== undefined && before !== remaining.length;
+}
 
 async function consumeOneShot(user, types, session) {
-  if (!Array.isArray(user.activeEffects)) return;
-  const now = Date.now();
-  for (let entry of user.activeEffects) {
-    if (
-      types.includes(entry.effectType) &&
-      (!entry.expiresAt || entry.expiresAt.getTime() > now)
-    ) {
-      if (entry.consumable !== false) user.activeEffects.pull(entry);
-      await user.save({ session });
-      return;
-    }
+  if (takeOneShot(user, types) || user.isModified?.('activeEffects')) {
+    await user.save({ session });
   }
 }
 
-module.exports = {
-  getUserBuffs,
-  consumeOneShot
-};
+module.exports = { getUserBuffs, pruneExpiredEffects, takeOneShot, consumeOneShot };

@@ -2,10 +2,6 @@ const User = require('../models/User');
 const Bet = require('../models/Bet');
 const Log = require('../models/Log');
 const StoreItem = require('../models/StoreItem');
-const PetItem = require('../models/PetItem');
-const CosmeticItem = require('../models/CosmeticItem');
-const CritterSpecies = require('../models/CritterSpecies');
-const Critter = require('../models/Critter');
 const Task = require('../models/Task');
 const Achievement = require('../models/Achievement');
 const fs = require('fs/promises');
@@ -48,40 +44,78 @@ async function checkSmtp() {
 async function checkContentCounts() {
   const [
     storeItems,
-    petItems,
-    cosmetics,
-    critterSpecies,
-    critters,
     tasks,
     achievements
   ] = await Promise.all([
     StoreItem.countDocuments(),
-    PetItem.countDocuments(),
-    CosmeticItem.countDocuments(),
-    CritterSpecies.countDocuments(),
-    Critter.countDocuments(),
     Task.countDocuments(),
     Achievement.countDocuments()
   ]);
 
-  const ok = storeItems > 0 && petItems > 0 && critterSpecies > 0 && tasks > 0 && achievements > 0;
+  const ok = storeItems > 0 && tasks > 0 && achievements > 0;
   return status(ok, {
     storeItems,
-    petItems,
-    cosmetics,
-    critterSpecies,
-    critters,
     tasks,
     achievements,
     message: ok ? 'Content collections are populated' : 'Run npm --prefix backend run seed:content'
   });
 }
 
+async function checkGroupReactions(mongoOk) {
+  if (!mongoOk) return status(false, { message: 'Database is unavailable' });
+
+  try {
+    let modelPath;
+    try {
+      modelPath = require.resolve('../models/GroupReactionConfig');
+    } catch (error) {
+      if (error.code !== 'MODULE_NOT_FOUND') throw error;
+      return status(false, { message: 'Group reactions model is unavailable' });
+    }
+    const GroupReactionConfig = require(modelPath);
+    const config = await GroupReactionConfig.findOne({ key: 'default' })
+      .select('lastIngestedAt lastIngestDateKey')
+      .lean();
+    return status(Boolean(config?.lastIngestedAt), {
+      lastIngestedAt: config?.lastIngestedAt || null,
+      lastIngestDateKey: config?.lastIngestDateKey || null,
+    });
+  } catch (err) {
+    console.error('Group reactions health check failed:', err);
+    return status(false, { message: 'Could not read group reactions configuration' });
+  }
+}
+
+exports.recalibrateBots = async (req, res) => {
+  try {
+    const { recalibrateEconomyBots } = require('../jobs/botSimulationJob');
+    if (typeof recalibrateEconomyBots !== 'function') {
+      return res.status(503).json({ message: 'Bot recalibration is unavailable' });
+    }
+
+    const summary = await recalibrateEconomyBots();
+    await Log.create({
+      action: 'Economy Bots Recalibrated',
+      admin: req.user._id,
+      details: JSON.stringify(summary) || '',
+    });
+    return res.json(summary);
+  } catch (err) {
+    console.error('Bot recalibration failed:', err);
+    return res.status(500).json({ message: 'Failed to recalibrate economy bots' });
+  }
+};
+
 exports.health = async (_req, res) => {
   const startedAt = Date.now();
   const mongoState = mongoose.connection.readyState;
   const mongoOk = mongoState === 1;
-  const [uploads, smtp, content] = await Promise.all([checkUploads(), checkSmtp(), checkContentCounts()]);
+  const [uploads, smtp, content, groupReactions] = await Promise.all([
+    checkUploads(),
+    checkSmtp(),
+    checkContentCounts(),
+    checkGroupReactions(mongoOk),
+  ]);
 
   const checks = {
     api: status(true, {
@@ -103,6 +137,7 @@ exports.health = async (_req, res) => {
       corsOriginsConfigured: Boolean(process.env.CORS_ORIGINS),
     }),
     content,
+    groupReactions,
   };
 
   const ok = Object.values(checks).every(check => check.ok);
@@ -242,9 +277,10 @@ exports.getBetOptions = async (req, res) => {
 
 exports.updateOptionOdds = async (req, res) => {
   const { title, optionId } = req.params;
-  const { odds } = req.body;
+  const { odds } = req.body || {};
+  const value = ['number', 'string'].includes(typeof odds) ? Number(odds) : NaN;
 
-  if (odds == null || isNaN(odds)) {
+  if (!Number.isFinite(value) || value < 1) {
     return res.status(400).json({ message: "Invalid odds value" });
   }
 
@@ -256,7 +292,7 @@ exports.updateOptionOdds = async (req, res) => {
     if (!opt) return res.status(404).json({ message: "Option not found" });
 
     const prev = opt.odds;
-    opt.odds = Number(odds);
+    opt.odds = value;
     await bet.save();
 
     await Log.create({

@@ -10,12 +10,18 @@ const {
   getStats,
   getPublicProfile,
   getMe,
+  completeOnboarding,
+  claimBailout,
+  getFeed,
 } = require('../controllers/userController');
 const { getTopUsers } = require('../controllers/leaderboardController');
 
 const router = express.Router();
 
 router.get('/me', authenticate, getMe);
+router.post('/onboarding/complete', authenticate, completeOnboarding);
+router.get('/feed', getFeed);
+router.post('/bailout', authenticate, claimBailout);
 
 router.get('/admin', authenticate, authorize('admin'), (req, res) => {
   res.json({ message: 'Tsk Tsk Tsk.' });

@@ -5,11 +5,12 @@
   "main": "index.js",
   "scripts": {
     "test": "node scripts/runTests.js",
+    "bots:recalibrate": "node scripts/recalibrateBots.js",
+    "db:reset-user-data": "node scripts/resetUserData.js",
     "start": "node index.js",
     "dev": "node --watch index.js",
     "smoke:production": "node scripts/smokeProduction.js",
-    "seed:content": "node scripts/seedContent.js",
-    "seed:content:with-critters": "node scripts/seedContent.js --with-critters"
+    "seed:content": "node scripts/seedContent.js"
   },
   "keywords": [],
   "author": "",
@@ -24,7 +25,7 @@
     "mongoose": "^9.7.2",
     "multer": "^2.2.0",
     "node-cron": "^4.5.0",
-    "nodemailer": "10.3.1",
+    "nodemailer": "10.6.3",
     "uuid": "^14.0.1"
   }
 }

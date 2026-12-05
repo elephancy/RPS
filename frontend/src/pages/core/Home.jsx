@@ -1,164 +1,220 @@
-import React, { useEffect, useState } from 'react';
-import { motion } from 'framer-motion';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { API_BASE } from '../../api';
 import {
-  CircleDollarSign,
-  Gamepad2,
-  ShieldCheck,
-  Sparkles,
-  PawPrint,
-  BarChart3,
-  Trophy,
-  CheckSquare,
-  BriefcaseBusiness
+  Activity, ArrowUpRight, BarChart3, BriefcaseBusiness, CheckSquare, CircleDollarSign,
+  Crown, Dice5, Gamepad2, LayoutDashboard, Play, Sparkles, Trophy,
 } from 'lucide-react';
-import { EmptyState, PageFrame, StatCard } from '../../components/ui/page';
+import { API_BASE } from '../../api';
+import { useAuth } from '../../context/AuthContext';
+import { PageFrame } from '../../components/ui/page';
+import { MemberStockVaultIcon } from '../../components/SvgSymbols';
 import { homeFeatureRoutes } from '../../config/appRoutes.mjs';
+import { CairoCountdown, getReactionStandings, HotStreak, ReactionName, useReactionBoard } from '../features/Leaderboard';
 
-const iconMap = {
-  bets: CircleDollarSign,
-  games: Gamepad2,
-  pet: PawPrint,
-  store: Sparkles,
-  economy: ShieldCheck,
-  market: BarChart3,
-  services: BriefcaseBusiness,
-  tasks: CheckSquare,
-  trophy: Trophy
+const reactionLink = '/leaderboard?tab=reactions';
+const features = {
+  '/bets': [CircleDollarSign, 'Pick a winner in Daily Group Markets.'],
+  '/games': [Gamepad2, 'Play Casino, Minefield, visual puzzles, and RPS.'],
+  '/store': [Sparkles, 'Shop for boosts and power-ups.'],
+  '/economy': [MemberStockVaultIcon, 'Open Member Stock packs and the Vault.'],
+  '/market': [BarChart3, 'Trade member stocks, crypto, and more.'],
+  '/services': [BriefcaseBusiness, 'Browse player services and paid requests.'],
+  '/tasks': [CheckSquare, 'Claim rewards from daily and weekly objectives.'],
+  '/leaderboard': [Trophy, 'See player, group reaction, and arcade standings.'],
 };
-
-const routeDescriptions = {
-  '/bets': 'Review odds, place wagers, and build parlays.',
-  '/games': 'Casino, Minefield, RPS, puzzles, crash, and more.',
-  '/games/virtual-pet': 'Feed, evolve, breed, shop, and run mini-games.',
-  '/store': 'Buy power-ups, boosts, cosmetics, and useful items.',
-  '/economy': 'Cards, auctions, raids, staking, loans, and guilds.',
-  '/market': 'Trade stocks, crypto, options, and member assets.',
-  '/services': 'Player-created services and paid requests.',
-  '/tasks': 'Daily and weekly objectives for steady coin progress.',
-  '/leaderboard': 'See top balances, RPS records, and puzzle standings.'
+const activityLabels = {
+  big_win: 'Big win',
+  reaction_crown: 'Reaction crown',
+  bet_opened: 'New bet',
+  bet_settled: 'Bet settled',
+  raid_win: 'Raid win',
+  market_move: 'Market move',
+  bailout: 'Bailout',
 };
+const activityTime = new Intl.DateTimeFormat(undefined, {
+  timeZone: 'Africa/Cairo',
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+});
 
-export default function Home() {
-  const [topUsers, setTopUsers] = useState([]);
+export function useActivityFeed(token) {
+  const [feed, setFeed] = useState(null);
 
   useEffect(() => {
-    fetch(`${API_BASE}/api/leaderboard/users?sort=balance`)
-      .then((r) => r.json())
-      .then((data) => setTopUsers(data.slice(0, 5)))
-      .catch((err) => console.error('Leaderboard fetch error:', err));
+    const controller = new AbortController();
+    async function refresh() {
+      try {
+        const res = await fetch(API_BASE + '/api/user/feed', {
+          headers: token ? { Authorization: 'Bearer ' + token } : undefined,
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error('Feed unavailable');
+        const data = await res.json();
+        if (!controller.signal.aborted) setFeed({ token, data });
+      } catch {
+        if (!controller.signal.aborted) setFeed(previous => previous?.token === token ? previous : { token, data: null });
+      }
+    }
+
+    refresh();
+    const timer = setInterval(refresh, 60_000);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [token]);
+
+  return feed && feed.token === token ? feed.data : null;
+}
+
+export function ActivityTicker({ feed, compact = false }) {
+  const items = (feed?.items ?? []).slice(0, 8);
+  return (
+    <section className="glass-card min-w-0 p-4" aria-label="Live activity ticker">
+      <h2 className="mb-3 flex items-center gap-2 font-bold text-white">
+        <Activity size={18} className="text-emerald-300" aria-hidden="true" /> Live Activity Ticker
+      </h2>
+      {items.length ? (
+        <ul className={compact ? 'flex gap-2 overflow-x-auto pb-2' : 'flex snap-x gap-2 overflow-x-auto pb-2'}>
+          {items.map((item, index) => {
+            const type = activityLabels[item.type] || 'Activity';
+            const time = Date.parse(item.createdAt);
+            return (
+              <li key={item._id ?? index} className={(compact ? 'w-48' : 'w-60') + ' shrink-0 snap-start rounded-xl border border-white/10 bg-white/5 px-3 py-2'}>
+                <div className="flex flex-wrap items-center justify-between gap-x-2 text-[11px]">
+                  <span className="font-bold text-emerald-200">{type}</span>
+                  {Number.isFinite(time) && <time dateTime={item.createdAt} className="text-white/55" title="Cairo time">{activityTime.format(time)}</time>}
+                </div>
+                <p className="mt-1 break-words text-sm font-semibold text-white/95">{item.title || type}</p>
+                {(item.actor || item.amount > 0) && (
+                  <p className="break-words text-xs text-white/70">
+                    {[item.actor, item.amount > 0 && Number(item.amount).toLocaleString() + ' coins', item.multiplier > 0 && item.multiplier + '×'].filter(Boolean).join(' · ')}
+                  </p>
+                )}
+                {item.detail && <p className="mt-0.5 break-words text-xs text-white/60">{item.detail}</p>}
+              </li>
+            );
+          })}
+        </ul>
+      ) : <p className="text-sm text-white/65">{feed ? 'No recent activity yet.' : 'Live activity is currently unavailable.'}</p>}
+    </section>
+  );
+}
+
+export default function Home() {
+  const { token } = useAuth();
+  const [topUsers, setTopUsers] = useState(null);
+  const { data: reactions, loading: reactionsLoading } = useReactionBoard();
+  const feed = useActivityFeed(token);
+  const crown = getReactionStandings(reactions)[0];
+  const prizePool = reactions?.dailyPrizes?.reduce((total, prize) => total + Number(prize), 0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(API_BASE + '/api/leaderboard/users?sort=balance&scope=humans', { signal: controller.signal })
+      .then(res => {
+        if (!res.ok) throw new Error('Player board unavailable');
+        return res.json();
+      })
+      .then(players => {
+        if (!controller.signal.aborted) setTopUsers(players.filter(player => !player.isBot).slice(0, 5));
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setTopUsers([]);
+      });
+    return () => controller.abort();
   }, []);
 
   return (
-    <PageFrame className="bg-[radial-gradient(circle_at_18%_3%,rgba(244,114,182,0.14),transparent_32%),radial-gradient(circle_at_88%_5%,rgba(34,211,238,0.12),transparent_32%),linear-gradient(180deg,#03040a_0%,#060816_48%,#030303_100%)]">
-      <section className="grid gap-8 py-8 lg:grid-cols-[1.1fr_.9fr] lg:items-center">
-        <motion.div
-          initial={{ opacity: 0, y: 24 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.45 }}
-        >
-          <h1 className="max-w-4xl text-5xl font-black leading-[0.95] text-white sm:text-7xl">
-            Arcade rounds, market moves, and collection progress in one loop.
+    <PageFrame className="pt-0! bg-[radial-gradient(ellipse_at_top_left,#233b2f_0%,#111d18_42%,#0a1110_85%)]">
+      <section className="grid items-center gap-6 py-6 lg:grid-cols-[1.15fr_.85fr] lg:py-10">
+        <div>
+          <h1 className="max-w-3xl text-4xl font-black leading-[1.03] tracking-tight sm:text-6xl">
+            Play the arcade.<br className="hidden sm:block" /> Trade Member Stocks.
           </h1>
-          <p className="mt-5 max-w-2xl text-base leading-7 text-white/65 sm:text-lg">
-            Play short games, build a portfolio, collect member cards, manage critters, and use coins across systems that feed into each other.
+          <p className="mt-4 max-w-xl text-base leading-7 text-white/70 sm:text-lg">
+            Cash out on the Casino Floor, solve a visual puzzle, or trade shares in your favorite group members.
           </p>
-          <div className="mt-7 flex flex-col gap-3 sm:flex-row">
-            <Link to="/dashboard" className="btn-primary px-6 py-3 text-center text-sm sm:text-base">
-              Open dashboard
-            </Link>
-            <Link to="/games" className="btn-secondary px-6 py-3 text-center text-sm sm:text-base">
-              Browse games
-            </Link>
+          <div className="mt-6 flex flex-wrap gap-2">
+            <Link to="/games" className="inline-flex items-center gap-2 rounded-xl border border-amber-100/50 bg-amber-300 px-5 py-3 text-sm font-black text-amber-950 transition-colors hover:bg-amber-200"><Play size={16} fill="currentColor" aria-hidden="true" /> Play arcade</Link>
+            <Link to="/dashboard" className="btn-secondary inline-flex items-center gap-2 px-5 py-3 text-sm"><LayoutDashboard size={16} aria-hidden="true" /> Dashboard</Link>
           </div>
-        </motion.div>
+        </div>
 
-        <motion.div
-          initial={{ opacity: 0, y: 24, scale: 0.98 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ delay: 0.12, duration: 0.45 }}
-          className="rounded-[36px] border border-white/10 bg-white/[0.06] p-5 shadow-2xl backdrop-blur-2xl"
-        >
-          <div className="grid gap-3 sm:grid-cols-2">
-            <StatCard label="Main loops" value="Games + Economy" tone="text-cyan-100" />
-            <StatCard label="Sessions" value="Quick rounds" tone="text-amber-100" />
-          </div>
-          <div className="mt-5 overflow-hidden rounded-[28px] border border-white/10 bg-black/25 p-4">
-            <div className="mb-4 text-xs uppercase tracking-[0.28em] text-white/40">Suggested path</div>
-            {['Play a round', 'Spend or invest coins', 'Claim progress', 'Upgrade collection'].map((step, index) => (
-              <div key={step} className="flex items-center gap-3 border-t  py-3 first:border-t-0">
-                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-sm font-black">{index + 1}</div>
-                <div className="font-semibold">{step}</div>
+        <section className="glass-card-strong min-w-0 p-4 sm:p-5" aria-labelledby="home-crown">
+          <div className="rounded-2xl border border-amber-300/25 bg-[radial-gradient(circle_at_top_left,#f59e0b22,transparent_80%)] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 id="home-crown" className="flex items-center gap-2 font-bold text-amber-100"><Crown size={18} aria-hidden="true" /> Group Reaction Crown</h2>
+              <Link to={reactionLink} className="inline-flex items-center gap-1 text-xs font-semibold text-amber-200 hover:underline">Open board <ArrowUpRight size={13} aria-hidden="true" /></Link>
+            </div>
+            {crown && Number(crown.todayReacts) > 0 ? (
+              <div className="my-4">
+                <p className="text-xs font-semibold uppercase tracking-wide text-amber-100/70">Today’s #1</p>
+                <p className="break-words text-2xl font-black"><ReactionName entry={crown} rank={1} /></p>
+                <p className="text-sm text-white/70">{Number(crown.todayReacts).toLocaleString()} reactions</p>
               </div>
-            ))}
+            ) : (
+              <p className="my-4 text-sm text-white/70">{reactions ? 'The crown is open. No reactions today yet.' : reactionsLoading ? 'Loading today’s crown…' : 'Today’s crown is currently unavailable.'}</p>
+            )}
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-white/75">
+              {prizePool != null && <span><strong className="text-amber-100">{prizePool.toLocaleString()} coins</strong> daily prize pool</span>}
+              {reactions?.nextResetAt && <CairoCountdown nextResetAt={reactions.nextResetAt} />}
+            </div>
           </div>
-        </motion.div>
+          <Link to="/bets" className="mt-3 flex items-center gap-2 rounded-xl border border-white/10 bg-black/25 px-3 py-2.5 text-sm font-bold text-white transition-colors hover:border-amber-200/40">
+            <Dice5 size={17} className="text-amber-200" aria-hidden="true" /> Daily Group Markets
+            <ArrowUpRight size={15} className="ml-auto text-amber-200" aria-hidden="true" />
+          </Link>
+        </section>
       </section>
 
-      <section className="py-6 sm:py-12">
-        <motion.div
-          className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5"
-          initial="hidden"
-          whileInView="visible"
-          viewport={{ once: true, margin: '-120px' }}
-          transition={{ staggerChildren: 0.08 }}
-        >
+      <ActivityTicker feed={feed} />
+
+      <section className="mt-6 grid items-start gap-5 lg:grid-cols-[1fr_.7fr]">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {homeFeatureRoutes.map(route => {
-            const Icon = iconMap[route.icon] || Gamepad2;
-            const desc = routeDescriptions[route.path] || 'Open this section.';
+            const [Icon, description] = features[route.path];
             return (
-            <motion.div
-              key={route.path}
-              className="glass-card interactive-lift p-6 will-change-transform"
-              whileHover={{ scale: 1.02 }}
-              initial={{ opacity: 0, y: 30 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              viewport={{ once: true }}
-            >
-              <Link to={route.path} className="block">
-                <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl border border-white/10  text-pink-300">
-                  <Icon size={20} />
+              <Link key={route.path} to={route.path} className="glass-card flex gap-3 p-3 transition-colors hover:border-pink-200/35">
+                <Icon size={19} className="mt-0.5 size-[19px] shrink-0 text-pink-200" aria-hidden="true" />
+                <div>
+                  <h2 className="font-bold">{route.label}</h2>
+                  <p className="mt-0.5 text-sm text-white/65">{description}</p>
                 </div>
-                <h3 className="text-lg font-semibold mb-2">{route.label}</h3>
-                <p className="text-sm text-white/65 leading-6">{desc}</p>
               </Link>
-            </motion.div>
-          )})}
-        </motion.div>
-      </section>
-      <section className="pb-10">
-        <div className="max-w-3xl mx-auto glass-card-strong p-5 sm:p-6">
-          <h2 className="text-center text-xl sm:text-2xl font-bold mb-4">Top players</h2>
-          {topUsers.length ? (
-            <ul className="divide-y divide-white/10">
-              {topUsers.map((user, i) => (
-                <li key={user._id} className="flex items-center justify-between gap-3 py-3">
-                  <div className="flex items-center gap-3">
-                    <span className="text-sm text-white/50 w-5 text-right">{i + 1}.</span>
-                    <img
-                      src={
-                        user.profileImage
-                          ? user.profileImage.startsWith('http')
-                            ? user.profileImage
-                            : `${API_BASE}${user.profileImage}`
-                          : '/assets/avatars/default-avatar.ico'
-                      }
-                      alt={user.username}
-                      className="w-9 h-9 rounded-full object-cover border border-white/10"
-                    />
-                    <Link to={`/profile/${user.username}`} className="text-white text-sm font-medium hover:underline">
-                      {user.username}
-                    </Link>
+            );
+          })}
+        </div>
+        <section className="glass-card p-4">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-black">Top Players</h2>
+            <Link to="/leaderboard" className="inline-flex items-center gap-1 text-sm font-semibold text-cyan-100 hover:underline">Full leaderboard <ArrowUpRight size={13} aria-hidden="true" /></Link>
+          </div>
+          {topUsers?.length ? (
+            <ol className="divide-y divide-white/10">
+              {topUsers.map((player, index) => (
+                <li key={player._id ?? player.username} className="flex items-center gap-2 py-2.5">
+                  <span className="w-4 shrink-0 text-right text-xs text-white/60">{index + 1}</span>
+                  <img
+                    src={player.profileImage ? (player.profileImage.startsWith('http') ? player.profileImage : API_BASE + player.profileImage) : '/assets/avatars/default-avatar.ico'}
+                    onError={event => {
+                      if (!event.currentTarget.src.endsWith('/assets/avatars/default-avatar.ico')) event.currentTarget.src = '/assets/avatars/default-avatar.ico';
+                    }}
+                    alt=""
+                    className="h-8 w-8 shrink-0 rounded-full object-cover ring-1 ring-white/10"
+                  />
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
+                    <Link to={'/profile/' + encodeURIComponent(player.username)} className="max-w-full truncate text-sm font-bold hover:underline">{player.username}</Link>
+                    <HotStreak value={player.winStreak} />
                   </div>
-                  <span className="text-pink-300 font-bold text-sm">{Number(user.balance || 0).toLocaleString()} coins</span>
+                  <span className="shrink-0 text-sm font-bold tabular-nums text-amber-100">{Number(player.balance ?? 0).toLocaleString()} coins</span>
                 </li>
               ))}
-            </ul>
-          ) : (
-            <EmptyState title="Leaderboard loading" description="Top players will appear here once the leaderboard responds." />
-          )}
-        </div>
+            </ol>
+          ) : <p className="py-2 text-sm text-white/65">{topUsers ? 'No player standings available.' : 'Loading player standings…'}</p>}
+        </section>
       </section>
     </PageFrame>
   );

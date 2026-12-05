@@ -2,14 +2,10 @@ const { spawn } = require('child_process');
 const path = require('path');
 
 const root = path.join(__dirname, '..');
-const includeCritters = process.argv.includes('--with-critters');
 
 const scripts = [
   ['Store items', 'seeders/storeSeeder.js'],
-  ['Critter species', 'seeders/speciesSeeder.js'],
-  ['Pet shop items', 'seeders/shopSeeder.js'],
   ['Tasks and achievements', 'seeders/tasksAndAchievementsSeeder.js'],
-  ...(includeCritters ? [['Starter critters for existing users', 'seeders/crittersSeeder.js']] : []),
 ];
 
 function runScript([label, relativePath]) {

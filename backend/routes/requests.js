@@ -5,9 +5,27 @@ const { authenticate, authorize } = require('../middleware/auth');
 
 router.post('/bets', authenticate, async (req, res) => {
   try {
-    const doc = await BetRequest.create({ userId: req.user._id, ...req.body });
+    const title = String(req.body?.title || '').trim();
+    if (!title) {
+      return res.status(400).json({ error: 'Title is required.' });
+    }
+    const allowedFormats = ['decimal', 'american', 'fractional'];
+    const oddsFormat = allowedFormats.includes(req.body?.oddsFormat)
+      ? req.body.oddsFormat
+      : 'decimal';
+    const doc = await BetRequest.create({
+      userId: req.user._id,
+      title: title.slice(0, 140),
+      market: String(req.body?.market || '').trim().slice(0, 300),
+      oddsFormat,
+      desiredOdds: String(req.body?.desiredOdds || '').trim().slice(0, 40),
+      stake: String(req.body?.stake || '').trim().slice(0, 40),
+      notes: String(req.body?.notes || '').trim().slice(0, 600),
+    });
     res.json(doc);
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
 });
 
 router.get('/', authenticate, async (req, res) => {

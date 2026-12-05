@@ -1,191 +1,144 @@
-import React, { useEffect, useState } from 'react';
-import { motion } from 'framer-motion';
-import { useNavigate } from 'react-router-dom';
-import { BadgeCheck, Bomb, Brain, CircleDollarSign, Crown, Gamepad2, Hand, Landmark, MousePointerClick, Package, PawPrint, ShieldQuestion, Sparkles, Store } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  ArrowDownUp, ArrowRight, ChartNoAxesCombined, CircleDot, Clock3,
+  Coins, Crown, Dices, Flag, Gamepad2, Layers, Play, Spade,
+} from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { API_BASE } from '../../api';
-import { PageFrame, PageHero, StatCard } from '../../components/ui/page';
+import { PageFrame } from '../../components/ui/page';
+import {
+  DragonTowerIcon, MemberStockVaultIcon, MineGemIcon, NonogramGridIcon, PlinkoIcon,
+  QueensCrownIcon, RpsMoveIcon, TangoIcon, ZipPathIcon,
+} from '../../components/SvgSymbols';
 
-const games = [
-  {
-    slug: 'spinner',
-    name: 'Spinner',
-    title: 'Timed reward bursts',
-    icon: CircleDollarSign,
-    tone: 'from-cyan-500/20 to-blue-500/10'
-  },
-  {
-    slug: 'minefield',
-    name: 'Minefield',
-    title: 'Risk, reveal, cash out',
-    icon: Bomb,
-    tone: 'from-orange-500/20 to-red-500/10'
-  },
-  {
-    slug: 'casino',
-    name: 'Casino',
-    title: 'Blackjack, slots, roulette, coin flip, and quick casino bets',
-    icon: Landmark,
-    tone: 'from-emerald-500/20 to-teal-500/10'
-  },
-  {
-    slug: 'advanced-arcade',
-    name: 'Advanced Arcade',
-    title: 'Crash, dice duel, higher/lower, and bot race',
-    icon: Gamepad2,
-    tone: 'from-amber-500/20 to-rose-500/10'
-  },
-  {
-    slug: 'market',
-    name: 'Market',
-    title: 'Stocks, crypto, options, and prestige',
-    icon: Crown,
-    tone: 'from-sky-500/20 to-indigo-500/10',
-    to: '/market'
-  },
-  {
-    slug: 'economy',
-    name: 'Economy Hub',
-    title: 'Cards, auctions, crafting, guilds, raids, loans, and staking',
-    icon: Landmark,
-    tone: 'from-yellow-500/20 to-cyan-500/10',
-    to: '/economy'
-  },
-  {
-    slug: 'click-frenzy',
-    name: 'Click Frenzy',
-    title: 'Fast hands, short windows',
-    icon: MousePointerClick,
-    tone: 'from-fuchsia-500/20 to-pink-500/10'
-  },
-  {
-    slug: 'rps',
-    name: 'RPS Arena',
-    title: 'Challenge players or bots',
-    icon: Hand,
-    tone: 'from-violet-500/20 to-indigo-500/10'
-  },
-  {
-    slug: 'puzzle-rush',
-    name: 'Puzzle Rush',
-    title: 'Daily brain runs',
-    icon: Brain,
-    tone: 'from-sky-500/20 to-cyan-500/10'
-  },
-  {
-    slug: 'virtual-pet',
-    name: 'Pet Sanctuary',
-    title: 'Care, feed, train, and play critter mini-games',
-    icon: PawPrint,
-    tone: 'from-lime-500/20 to-emerald-500/10'
-  },
-  {
-    slug: 'virtual-pet-gacha',
-    name: 'Critter Gacha',
-    title: 'Open packs and collect rarer critters',
-    icon: Sparkles,
-    tone: 'from-purple-500/20 to-fuchsia-500/10',
-    to: '/games/virtual-pet/gacha'
-  },
-  {
-    slug: 'virtual-pet-shop',
-    name: 'Pet Shop',
-    title: 'Buy food, toys, shards, cosmetics, and pets',
-    icon: Store,
-    tone: 'from-rose-500/20 to-orange-500/10',
-    to: '/games/virtual-pet/shop'
-  },
-  {
-    slug: 'virtual-pet-breeding',
-    name: 'Breeding Lab',
-    title: 'Pair critters and hatch new generations',
-    icon: ShieldQuestion,
-    tone: 'from-teal-500/20 to-lime-500/10',
-    to: '/games/virtual-pet/breeding'
-  },
-  {
-    slug: 'store',
-    name: 'Store',
-    title: 'Power-ups, boosts, and cosmetics',
-    icon: Package,
-    tone: 'from-slate-400/20 to-blue-500/10',
-    to: '/store'
-  },
-  {
-    slug: 'services',
-    name: 'Services',
-    title: 'Player-created services and paid requests',
-    icon: BadgeCheck,
-    tone: 'from-indigo-500/20 to-violet-500/10',
-    to: '/services'
-  }
+const featured = [
+  { id: 'crash', name: 'Crash', icon: ChartNoAxesCombined, risk: 'High volatility', max: '50×', tone: 'border-rose-300/30 bg-rose-950/45 text-rose-200' },
+  { id: 'plinko', name: 'Plinko', icon: PlinkoIcon, risk: 'Adjustable risk', max: '110×', tone: 'border-fuchsia-300/30 bg-fuchsia-950/45 text-fuchsia-200' },
+  { id: 'tower', name: 'Dragon Tower', icon: DragonTowerIcon, risk: 'Adjustable risk', max: '248.32×', tone: 'border-orange-300/30 bg-orange-950/45 text-orange-200' },
 ];
+
+const classics = [
+  ['blackjack', 'Blackjack', Spade],
+  ['roulette', 'Roulette', CircleDot],
+  ['slots', 'Slots', Layers],
+  ['coin-flip', 'Coin Flip', Coins],
+  ['higher-lower', 'Higher / Lower', ArrowDownUp],
+  ['dice-duel', 'Dice Duel', Dices],
+  ['bot-race', 'Bot Race', Flag],
+];
+
+const puzzles = [
+  ['Queens', QueensCrownIcon],
+  ['Nonogram', NonogramGridIcon],
+  ['Tango', TangoIcon],
+  ['Zip', ZipPathIcon],
+];
+
+const cardStyle = 'group flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#141918] p-4 text-white transition-colors hover:border-amber-300/45 hover:bg-[#1c2320] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200 sm:p-5';
+const pillStyle = 'rounded-md bg-black/35 px-1.5 py-1 text-[11px] font-semibold leading-tight';
+
+function LobbyCard({ to, title, description, icon: Icon, note, children }) {
+  return (
+    <Link to={to} className={cardStyle}>
+      <div className="flex items-start justify-between gap-3">
+        <span className="grid size-12 place-items-center rounded-lg border border-white/10 bg-black/30 text-amber-200">
+          <Icon className="size-8" aria-hidden="true" />
+        </span>
+        <ArrowRight size={19} className="mt-1 shrink-0 text-white/50 group-hover:text-amber-200" aria-hidden="true" />
+      </div>
+      <div>
+        <h2 className="text-xl font-black leading-tight">{title}</h2>
+        <p className="mt-1 text-sm text-white/65">{description}</p>
+      </div>
+      {note && <span className={pillStyle + ' self-start text-amber-100'}>{note}</span>}
+      {children}
+    </Link>
+  );
+}
+
+function RpsBadge({ className }) {
+  return <RpsMoveIcon move="scissors" className={className} />;
+}
 
 export default function Games() {
   const { token } = useAuth();
-  const navigate = useNavigate();
-  const [unlocked, setUnlocked] = useState(new Set());
+  const [spinnerStatus, setSpinnerStatus] = useState(null);
 
   useEffect(() => {
     if (!token) return;
-    fetch(`${API_BASE}/api/games/progress`, {
-      headers: { Authorization: `Bearer ${token}` }
+    const controller = new AbortController();
+    fetch(API_BASE + '/api/games/progress', {
+      headers: { Authorization: 'Bearer ' + token },
+      signal: controller.signal,
     })
-      .then(r => r.json())
-      .then(data => setUnlocked(new Set(data.unlockedGames || [])))
-      .catch(() => setUnlocked(new Set()));
+      .then(response => response.ok ? response.json() : null)
+      .then(data => {
+        if (!controller.signal.aborted) setSpinnerStatus({ token, ready: data?.readySpinners });
+      })
+      .catch(() => {});
+    return () => controller.abort();
   }, [token]);
 
+  const readySpinners = spinnerStatus?.token === token ? spinnerStatus?.ready : 0;
+
   return (
-    <PageFrame className="bg-[radial-gradient(circle_at_18%_6%,rgba(168,85,247,0.16),transparent_32%),radial-gradient(circle_at_86%_0%,rgba(20,184,166,0.12),transparent_32%),linear-gradient(180deg,#050816_0%,#09090b_55%,#020202_100%)]">
-      <div className="mx-auto max-w-6xl">
-        <PageHero
-          title="Arcade library"
-          description="Each mode has a different rhythm, payoff curve, and risk profile. Core games, economy systems, and pet systems stay visible from one place."
-          actions={<StatCard label="Available" value={unlocked.size || games.length} tone="text-cyan-100" />}
-        />
+    <PageFrame className="pt-0! bg-[radial-gradient(ellipse_at_top,#21362c_0%,#101b17_44%,#0a1110_85%)]">
+      <div className="mx-auto max-w-6xl space-y-4 py-5 sm:py-8">
+        <header className="flex items-center gap-3 sm:gap-4">
+          <span className="grid size-12 shrink-0 place-items-center rounded-xl border border-amber-200/35 bg-amber-300/15 text-amber-200 sm:size-14">
+            <Gamepad2 size={27} aria-hidden="true" />
+          </span>
+          <h1 className="text-4xl font-black tracking-tight sm:text-5xl">Arcade Lobby</h1>
+        </header>
 
-        <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
-          {games.map((game, index) => {
-            const alwaysOpen = ['market', 'economy', 'advanced-arcade', 'store', 'services'].includes(game.slug) || game.slug.startsWith('virtual-pet');
-            const isUnlocked = unlocked.size === 0 ? true : unlocked.has(game.slug) || alwaysOpen;
-            const Icon = game.icon;
-
-            return (
-              <motion.button
-                key={game.slug}
-                type="button"
-                onClick={() => isUnlocked && navigate(game.to || `/games/${game.slug}`)}
-                initial={{ opacity: 0, y: 18 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: index * 0.06 }}
-                whileHover={{ y: -6, rotate: -0.3 }}
-                className={`group rounded-3xl border p-5 text-left shadow-xl transition duration-300 ${
-                  isUnlocked
-                    ? `border-white/10 bg-gradient-to-br ${game.tone} hover:border-white/20`
-                    : 'pointer-events-none border-white/5 bg-white/5 opacity-45'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/10 bg-black/20 text-white/85">
-                      <Icon size={24} />
-                    </div>
-                    <h2 className="text-2xl font-semibold">{game.name}</h2>
-                    <p className="mt-2 text-sm text-white/70">{game.title}</p>
+        <section className="rounded-2xl border border-amber-200/25 bg-[#111918] p-3 shadow-[0_7px_0_#080d0c] sm:p-5" aria-labelledby="casino-floor">
+          <h2 id="casino-floor" className="mb-3 flex items-center gap-2 text-2xl font-black text-amber-100">
+            <Spade size={18} aria-hidden="true" /> Casino Floor
+          </h2>
+          <div className="grid gap-2 sm:grid-cols-3 sm:gap-3">
+            {featured.map(({ id, name, icon: Icon, risk, max, tone }) => (
+              <Link key={id} to={'/games/casino?game=' + id} className={
+                'group flex min-w-0 items-center gap-2 rounded-xl border p-2.5 transition hover:brightness-125 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200 sm:flex-wrap sm:p-4 lg:flex-nowrap ' + tone
+              }>
+                <Icon className="size-10 shrink-0 sm:size-12" aria-hidden="true" />
+                <div className="min-w-0 flex-1">
+                  <h3 className="text-base font-black text-white sm:text-lg">{name}</h3>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    <span className={pillStyle}>{risk}</span>
+                    <span className={pillStyle}>{max} max</span>
                   </div>
-                  <span className="rounded-full border border-white/10 bg-black/25 px-3 py-1 text-[11px] uppercase tracking-[0.2em] text-white/70">
-                    {isUnlocked ? 'Open' : 'Locked'}
-                  </span>
                 </div>
-                <div className="mt-6 h-px w-full bg-white/10" />
-                <div className="mt-4 flex items-center justify-between text-xs uppercase tracking-[0.2em] text-white/45">
-                  <span>Play now</span>
-                  <span className="group-hover:text-white transition">→</span>
-                </div>
-              </motion.button>
-            );
-          })}
+                <span className="grid size-8 shrink-0 place-items-center rounded-full bg-white/10 transition group-hover:bg-white/20">
+                  <Play size={13} fill="currentColor" aria-hidden="true" />
+                </span>
+              </Link>
+            ))}
+          </div>
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {classics.map(([id, name, Icon]) => (
+              <Link key={id} to={'/games/casino?game=' + id} className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-sm font-semibold text-white/85 transition-colors hover:border-amber-200/40 hover:text-amber-100 focus-visible:outline-2 focus-visible:outline-amber-200">
+                <Icon size={15} className="text-amber-200" aria-hidden="true" /> {name}
+              </Link>
+            ))}
+          </div>
+        </section>
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <LobbyCard to="/games/minefield" title="Minefield" description="Find gems. Climb the ladder. Cash out." icon={MineGemIcon} note="3×3 / 5×5 / 7×7" />
+          <LobbyCard to="/games/puzzle-rush" title="Infinite Visual Puzzles" description="Four endless touch boards." icon={QueensCrownIcon}>
+            <ul className="flex flex-wrap gap-2 text-xs text-white/75">
+              {puzzles.map(([name, Icon]) => (
+                <li key={name} className="flex items-center gap-0.5">
+                  <Icon className="size-5" />{name}
+                </li>
+              ))}
+            </ul>
+          </LobbyCard>
+          <LobbyCard to="/games/spinner" title="Prize Wheel Spinners" description="Four wheels with their own rewards and cooldowns." icon={Clock3} note={readySpinners > 0 ? readySpinners + ' ready to spin' : '1h · 12h · Daily · Weekly'} />
+          <LobbyCard to="/games/rps" title="RPS Duels" description="Play against bots or send a player invite." icon={RpsBadge} />
+          <LobbyCard to="/economy" title="Member Stock Packs & Vault" description="Rip packs for cards and live stock drops." icon={MemberStockVaultIcon} />
+          <LobbyCard to="/bets" title="Bets & Daily Group Markets" description="Make a pick on the next Reaction Crown." icon={Crown} />
         </div>
       </div>
     </PageFrame>

@@ -21,7 +21,6 @@ const taskSchema = new mongoose.Schema({
       'tasksCompleted',
       'minefieldPlays','minefieldWins',
       'puzzleSolves',
-      'clickFrenzyClicks',
       'casinoPlays','casinoWins',
       'rpsPlays','rpsWins',
       'slotsPlays','slotsWins',
