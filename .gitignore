@@ -1,0 +1,20 @@
+backend/.env
+backend/node_modules
+
+frontend/.env
+frontend/node_modules
+
+deploy/.env
+node_modules
+backend/public/downloads/*.apk
+
+# Local dependencies, build output, and data
+.env
+.env.*
+.venv/
+build/
+dist/
+/datasets/
+!.env.example
+!.env.sample
+!.env.template
