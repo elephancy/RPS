@@ -24,7 +24,7 @@ const Cookies = lazy(() => import('./pages/core/Cookies'));
 const PublicProfile = lazy(() => import('./pages/user/PublicProfile'));
 const Dashboard = lazy(() => import('./pages/user/Dashboard'));
 const Leaderboard = lazy(() => import('./pages/features/Leaderboard'));
-const Admin = lazy(() => import('./pages/core/AdminPanel'));
+const AdminPanel = lazy(() => import('./pages/core/AdminPanel'));
 const Bets = lazy(() => import('./pages/bets/Bets'));
 const Parlay = lazy(() => import('./pages/bets/Parlay'));
 const Profile = lazy(() => import('./pages/user/Profile'));
@@ -109,7 +109,16 @@ function App() {
                   <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
                   <Route path="/leaderboard" element={<Leaderboard />} />
                   <Route path="/reactions" element={<Leaderboard defaultTab="reactions" />} />
-                  <Route path="/admin" element={<ProtectedRoute requireStaff><Admin /></ProtectedRoute>} />
+                  <Route path="/admin" element={<ProtectedRoute requireStaff><AdminPanel section="group-reacts" /></ProtectedRoute>} />
+                  <Route path="/admin/health" element={<ProtectedRoute requireStaff><AdminPanel section="health" /></ProtectedRoute>} />
+                  <Route path="/admin/users" element={<ProtectedRoute requireStaff><AdminPanel section="users" /></ProtectedRoute>} />
+                  <Route path="/admin/requests" element={<ProtectedRoute requireStaff><AdminPanel section="requests" /></ProtectedRoute>} />
+                  <Route path="/admin/bets" element={<ProtectedRoute requireStaff><AdminPanel section="bets" /></ProtectedRoute>} />
+                  <Route path="/admin/group-reacts" element={<ProtectedRoute requireStaff><AdminPanel section="group-reacts" /></ProtectedRoute>} />
+                  <Route path="/admin/tasks" element={<ProtectedRoute requireStaff><AdminPanel section="tasks" /></ProtectedRoute>} />
+                  <Route path="/admin/achievements" element={<ProtectedRoute requireStaff><AdminPanel section="achievements" /></ProtectedRoute>} />
+                  <Route path="/admin/store" element={<ProtectedRoute requireStaff><AdminPanel section="store" /></ProtectedRoute>} />
+                  <Route path="/admin/logs" element={<ProtectedRoute requireStaff><AdminPanel section="logs" /></ProtectedRoute>} />
                   <Route path="/bets" element={<ProtectedRoute><Bets /></ProtectedRoute>} />
                   <Route path="/bets/parlay" element={<ProtectedRoute><Parlay /></ProtectedRoute>} />
                   <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />

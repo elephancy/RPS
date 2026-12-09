@@ -174,6 +174,14 @@ const expandedItems = [
   { name:'Vault Keycard', emoji:'💳', type:'badge', effect:'+55% on one payout', effectType:'reward-multiplier', effectValue:1.55, price:56000, consumable:true, stock:1, description:'A scarce keycard for a major payout.' }
 ];
 
+async function pruneOrphanedInventory() {
+  const validIds = await StoreItem.distinct('_id');
+  await User.updateMany(
+    {},
+    { $pull: { inventory: { item: { $nin: validIds } } } }
+  );
+}
+
 async function runStoreSeeder() {
   if (mongoose.connection.readyState === 0) {
     await mongoose.connect(process.env.MONGO_URI);
@@ -209,11 +217,7 @@ async function runStoreSeeder() {
 
   await StoreItem.updateMany({}, { $set: { active: true } });
 
-  const validIds = await StoreItem.distinct('_id');
-  await User.updateMany(
-    {},
-    { $pull: { inventory: { item: { $nin: validIds } } } }
-  );
+  await pruneOrphanedInventory();
 
   console.log(`✅ Store seeder complete:
   • ${upsertedCount} new items created
@@ -231,3 +235,4 @@ if (require.main === module) {
 }
 
 module.exports = runStoreSeeder;
+module.exports.pruneOrphanedInventory = pruneOrphanedInventory;

@@ -17,8 +17,8 @@ function resolveApkPath() {
 exports.getVersion = (_req, res) => {
   res.json({
     platform: 'android',
-    versionCode: Number(process.env.ANDROID_APP_VERSION_CODE || 2),
-    versionName: process.env.ANDROID_APP_VERSION_NAME || '2.0.0',
+    versionCode: Number(process.env.ANDROID_APP_VERSION_CODE || 3),
+    versionName: process.env.ANDROID_APP_VERSION_NAME || '2.0.1',
     minSupportedVersionCode: Number(process.env.ANDROID_MIN_SUPPORTED_VERSION_CODE || 2),
     downloadUrl: process.env.ANDROID_APK_URL || '/api/app/download',
     apiDownloadUrl: '/api/app/download',

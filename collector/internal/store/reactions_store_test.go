@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -22,6 +23,8 @@ var (
 	sentAt  = time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
 )
 
+const testChat = "123@g.us"
+
 func testStore(t *testing.T, path string) *ReactionsStore {
 	t.Helper()
 	state, err := Open(t.Context(), path)
@@ -34,14 +37,14 @@ func testStore(t *testing.T, path string) *ReactionsStore {
 
 func record(t *testing.T, state *ReactionsStore, id string, person Participant, at time.Time) {
 	t.Helper()
-	if err := state.RecordMessage(t.Context(), id, person, at); err != nil {
+	if _, err := state.RecordMessage(t.Context(), testChat, id, person, at, ""); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func react(t *testing.T, state *ReactionsStore, id string, person Participant, text string, at time.Time) {
 	t.Helper()
-	if err := state.ApplyReaction(t.Context(), id, person, text, at); err != nil {
+	if _, err := state.ApplyReaction(t.Context(), testChat, id, person, text, at); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -158,10 +161,16 @@ func TestDiskStoresOnlyAllowlistedMetadata(t *testing.T) {
 	const messageID = "unhashed-message-identifier"
 	const reactionText = "reaction-content-must-not-be-stored"
 	const phoneName = "+20 (100) 123-4567"
-	record(t, state, messageID, makeParticipant(author.Key, phoneName), sentAt)
+	const body = "i am going out to meet a private contact at " + phoneName
+	if _, err := state.RecordMessage(t.Context(), testChat, messageID, makeParticipant(author.Key, phoneName), sentAt, body); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.RecordMessage(t.Context(), testChat, "phone-message", author, sentAt, phoneName); err != nil {
+		t.Fatal(err)
+	}
 	react(t, state, messageID, reactor, reactionText, sentAt)
 	expectedColumns := map[string]string{
-		"messages":     "msg_hash,author_key,sent_at",
+		"messages":     "msg_hash,author_key,sent_at,snippet",
 		"reactions":    "msg_hash,reactor_key,reacted_at,date_key",
 		"participants": "participant_key,push_name_hint,updated_at",
 	}
@@ -182,16 +191,23 @@ func TestDiskStoresOnlyAllowlistedMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{messageID, reactionText, phoneName} {
+	for _, secret := range []string{testChat, messageID, reactionText, phoneName, body, "meet a private contact"} {
 		if bytes.Contains(contents, []byte(secret)) {
 			t.Fatalf("raw input was persisted: %q", secret)
 		}
 	}
+	if !bytes.Contains(contents, []byte("i am go...")) {
+		t.Fatal("missing sanitized teaser on disk")
+	}
 	reopened := testStore(t, path)
 	totals(t, reopened, sentAt, author.Key, 1, 1)
+	var phoneSnippet string
+	if err := reopened.db.QueryRowContext(t.Context(), `SELECT snippet FROM messages WHERE msg_hash = ?`, messageHash(testChat+":phone-message")).Scan(&phoneSnippet); err != nil || phoneSnippet != "" {
+		t.Fatalf("phone-only snippet = %q, err = %v", phoneSnippet, err)
+	}
 }
 
-func TestEmptySnapshotContainsAnEmptyParticipantSlice(t *testing.T) {
+func TestEmptySnapshotContainsEmptySlices(t *testing.T) {
 	state := testStore(t, ":memory:")
 	snapshot, err := state.BuildSnapshot(context.Background(), sentAt)
 	if err != nil {
@@ -200,4 +216,103 @@ func TestEmptySnapshotContainsAnEmptyParticipantSlice(t *testing.T) {
 	if snapshot.Participants == nil || len(snapshot.Participants) != 0 {
 		t.Fatalf("unexpected participants: %+v", snapshot.Participants)
 	}
+	if snapshot.TopMessagesToday == nil || len(snapshot.TopMessagesToday) != 0 ||
+		snapshot.TopMessagesAllTime == nil || len(snapshot.TopMessagesAllTime) != 0 {
+		t.Fatalf("unexpected top messages: %+v", snapshot)
+	}
+}
+
+func TestSnapshotRanksTopThreeMessagesByActiveReactions(t *testing.T) {
+	state := testStore(t, ":memory:")
+	previous := sentAt.Add(-24 * time.Hour)
+	tiedAt := sentAt.Add(2 * time.Minute)
+	people := []Participant{reactor, makeParticipant("p3", "Omar"), makeParticipant("p4", "Nour"), makeParticipant("p5", "Lina")}
+	for _, fixture := range []struct {
+		id, snippet  string
+		sent         time.Time
+		older, today int
+	}{
+		{"yesterday", "Movie night", previous, 4, 0},
+		{"today-first", "i am going out", sentAt.Add(time.Minute), 0, 3},
+		{"tie-one", "[photo]", tiedAt, 0, 2},
+		{"tie-two", "Hello world", tiedAt, 0, 2},
+		{"tie-earlier", "Hi", sentAt, 0, 2},
+		{"hidden", "", sentAt, 0, 4},
+		{"unreacted", "[sticker]", tiedAt, 0, 0},
+	} {
+		if _, err := state.RecordMessage(t.Context(), testChat, fixture.id, author, fixture.sent, fixture.snippet); err != nil {
+			t.Fatal(err)
+		}
+		for _, person := range people[:fixture.older] {
+			react(t, state, fixture.id, person, "👍", fixture.sent)
+		}
+		for _, person := range people[:fixture.today] {
+			react(t, state, fixture.id, person, "👍", tiedAt)
+		}
+	}
+	// A removal leaves this teaser unranked, even though its author remains known.
+	react(t, state, "unreacted", reactor, "👍", tiedAt)
+	react(t, state, "unreacted", reactor, "", tiedAt)
+	snapshot, err := state.BuildSnapshot(t.Context(), tiedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := TopMessage{author.Key, "i am go...", 3, "2026-12-04"}
+	photo := TopMessage{author.Key, "[photo]", 2, "2026-12-04"}
+	hello := TopMessage{author.Key, "Hello...", 2, "2026-12-04"}
+	// The hash of 123@g.us:tie-two sorts before the hash of 123@g.us:tie-one.
+	wantToday := []TopMessage{first, hello, photo}
+	wantAllTime := []TopMessage{{author.Key, "Movie...", 4, "2026-12-03"}, first, hello}
+	if !slices.Equal(snapshot.TopMessagesToday, wantToday) || !slices.Equal(snapshot.TopMessagesAllTime, wantAllTime) {
+		t.Fatalf("today = %+v, want %+v; all time = %+v, want %+v", snapshot.TopMessagesToday, wantToday, snapshot.TopMessagesAllTime, wantAllTime)
+	}
+}
+
+func TestOpenMigratesLegacyMessagesAndKeepsTheirReactions(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "legacy.sqlite")
+	db, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const id = "legacy-message"
+	const legacySchema = `CREATE TABLE messages (msg_hash TEXT PRIMARY KEY, author_key TEXT NOT NULL, sent_at INTEGER NOT NULL)`
+	if _, err := db.ExecContext(ctx, legacySchema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO messages VALUES (?, ?, ?)`, messageHash(id), author.Key, sentAt.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO reactions VALUES (?, ?, ?, ?)`, messageHash(id), reactor.Key, sentAt.Unix(), "2026-12-04"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO participants VALUES (?, ?, ?)`, author.Key, author.Hint, sentAt.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	state, err := OpenWithLegacyChat(ctx, path, testChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	totals(t, state, sentAt, author.Key, 1, 1)
+	snapshot, err := state.BuildSnapshot(ctx, sentAt)
+	if err != nil || len(snapshot.TopMessagesAllTime) != 0 {
+		t.Fatalf("legacy rows should have blank teasers: %+v (%v)", snapshot, err)
+	}
+	react(t, state, id, reactor, "", sentAt)
+	totals(t, state, sentAt, author.Key, 0, 0)
+	react(t, state, id, reactor, "👍", sentAt)
+	totals(t, state, sentAt, author.Key, 1, 1)
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := testStore(t, path)
+	totals(t, reopened, sentAt, author.Key, 1, 1)
 }

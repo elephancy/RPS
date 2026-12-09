@@ -371,8 +371,8 @@ test('app metadata returns the Android contract with default and configured valu
   const res = response();
   getVersion({}, res);
   assert.equal(res.body.platform, 'android');
-  assert.equal(res.body.versionCode, 2);
-  assert.equal(res.body.versionName, '2.0.0');
+  assert.equal(res.body.versionCode, 3);
+  assert.equal(res.body.versionName, '2.0.1');
   assert.equal(res.body.minSupportedVersionCode, 2);
   assert.equal(res.body.downloadUrl, '/api/app/download');
   assert.equal(res.body.apiDownloadUrl, '/api/app/download');

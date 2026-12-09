@@ -15,7 +15,7 @@ const UserHistory = require('../models/UserHistory');
 const bets = require('../controllers/betController');
 const users = require('../controllers/userController');
 const services = require('../controllers/serviceController');
-const { runReset } = require('../scripts/resetUserData');
+const { parseResetArgs, runReset } = require('../scripts/resetUserData');
 
 const id = () => new mongoose.Types.ObjectId();
 const sameId = (left, right) => String(left) === String(right);
@@ -374,10 +374,20 @@ function resetDatabase(initial, { missingOnDrop } = {}) {
   const writes = [];
   const matches = (document, query) => Object.entries(query).every(([key, value]) => {
     if (value && typeof value === 'object' && '$ne' in value) return document[key] !== value.$ne;
+    if (value && typeof value === 'object' && ('$in' in value || '$nin' in value)) {
+      const included = (value.$in || value.$nin).some(candidate => (
+        candidate instanceof RegExp ? candidate.test(document[key]) : candidate === document[key]
+      ));
+      return value.$in ? included : !included;
+    }
     return document[key] === value;
   });
   const update = (document, changes) => {
-    Object.assign(document, structuredClone(changes.$set));
+    for (const [key, value] of Object.entries(structuredClone(changes.$set))) {
+      const [parent, child] = key.split('.');
+      if (child) (document[parent] ??= {})[child] = value;
+      else document[key] = value;
+    }
     for (const key of Object.keys(changes.$unset || {})) delete document[key];
   };
   const db = {
@@ -471,4 +481,54 @@ test('reset defaults to exact read-only counts and execution preserves every cre
   assert.deepEqual(collections.get('tasks'), [{ goalType: 'betsPlaced', completedBy: [] }]);
   assert.deepEqual(collections.get('achievements'), [{ criteria: 'balance', claimedBy: [] }]);
   assert.deepEqual(collections.get('servicecatalog'), [{ untouched: true }]);
+});
+
+test('--wipe-users-except=feel keeps the matching admin and bots and clears group reactions', async t => {
+  t.mock.method(console, 'log', () => {});
+  const admin = {
+    _id: 'admin', username: 'Feel', email: 'feel@example.invalid', password: 'fixture-hash',
+    role: 'admin', status: 'active', emailVerified: true, profileImage: '/feel.png',
+  };
+  const bot = { _id: 'bot', username: 'DriftPacket', isBot: true };
+  const initial = {
+    users: [
+      { ...admin, balance: 50_000, inventory: ['item'], loginCount: 21, lastLoginDate: new Date() },
+      { _id: 'other', username: 'feel-good', isBot: false },
+      { _id: 'legacy', username: 'legacy-user' },
+      { ...bot, balance: 50_000, botProfile: { risk: 0.7, lastSimulatedAt: new Date() } },
+    ],
+    groupreactionparticipants: [{ participantKey: 'test' }],
+    groupreactionconfigs: [{
+      dailyPrizes: [100], lastIngestedAt: new Date(), lastIngestDateKey: '2024-01-01',
+      latestSnapshotAt: new Date(), topMessagesTodayDateKey: '2024-01-01',
+      topMessagesToday: [{}], topMessagesAllTime: [{}],
+    }],
+  };
+  const { mongooseInstance, collections, writes } = resetDatabase(initial);
+  const flag = '--wipe-users-except=feel';
+  assert.throws(() => parseResetArgs(['--wipe-users-except=,']), /username/i);
+  const preview = await runReset({ mongooseInstance, ...parseResetArgs([flag]) });
+  assert.equal(preview.usersToDelete, 2);
+  assert.equal(preview.usersPreserved, 2);
+  assert.equal(preview.collectionsToClear.find(entry => entry.name === 'groupreactionparticipants').documents, 1);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(Object.fromEntries(collections), initial);
+
+  await runReset({ mongooseInstance, ...parseResetArgs([flag, '--execute']) });
+  const [savedAdmin, savedBot] = collections.get('users');
+  assert.deepEqual(collections.get('users').map(({ _id }) => _id), ['admin', 'bot']);
+  for (const [key, value] of Object.entries(admin)) assert.equal(savedAdmin[key], value, key);
+  assert.equal(savedAdmin.balance, 1000);
+  assert.equal(savedAdmin.onboardingCompleted, true);
+  assert.equal(savedAdmin.loginCount, 0);
+  assert.equal(savedAdmin.lastLoginDate, undefined);
+  assert.deepEqual(savedAdmin.inventory, []);
+  assert.equal(savedBot.isBot, true);
+  assert.equal(savedBot.balance, 1000);
+  assert.deepEqual(savedBot.botProfile, { risk: 0.7, lastSimulatedAt: null });
+  assert.deepEqual(collections.get('groupreactionparticipants'), []);
+  assert.deepEqual(collections.get('groupreactionconfigs'), [{
+    dailyPrizes: [100], lastIngestedAt: null, lastIngestDateKey: '',
+    latestSnapshotAt: null, topMessagesTodayDateKey: '', topMessagesToday: [], topMessagesAllTime: [],
+  }]);
 });

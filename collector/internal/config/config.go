@@ -19,7 +19,7 @@ const (
 )
 
 type Config struct {
-	TargetGroupJID    string
+	TargetGroupJIDs   []string
 	APIURL            string
 	IngestSecret      string
 	ParticipantSalt   string
@@ -34,11 +34,16 @@ func Load(mode Mode) (Config, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Config{}, errors.New("could not read .env")
 	}
-	get := func(key string) string {
+	lookup := func(key string) (string, bool) {
 		if value, ok := os.LookupEnv(key); ok {
-			return value
+			return value, true
 		}
-		return fileEnv[key]
+		value, ok := fileEnv[key]
+		return value, ok
+	}
+	get := func(key string) string {
+		value, _ := lookup(key)
+		return value
 	}
 
 	var cfg Config
@@ -70,11 +75,23 @@ func Load(mode Mode) (Config, error) {
 		return cfg, nil
 	}
 
-	cfg.TargetGroupJID = strings.TrimSpace(get("WA_TARGET_GROUP_JID"))
-	if cfg.TargetGroupJID == "" {
-		return Config{}, errors.New("WA_TARGET_GROUP_JID is required in live mode")
+	groupList, configured := lookup("WA_TARGET_GROUP_JIDS")
+	groups := strings.Split(groupList, ",")
+	if !configured {
+		groups = []string{get("WA_TARGET_GROUP_JID")}
 	}
-	cfg.PushInterval = time.Minute
+	seen := make(map[string]struct{})
+	for _, group := range groups {
+		group = strings.TrimSpace(group)
+		if _, exists := seen[group]; group != "" && !exists {
+			seen[group] = struct{}{}
+			cfg.TargetGroupJIDs = append(cfg.TargetGroupJIDs, group)
+		}
+	}
+	if len(cfg.TargetGroupJIDs) == 0 {
+		return Config{}, errors.New("WA_TARGET_GROUP_JIDS or WA_TARGET_GROUP_JID is required in live mode")
+	}
+	cfg.PushInterval = time.Second
 	if value := strings.TrimSpace(get("PUSH_INTERVAL_SECONDS")); value != "" {
 		seconds, err := strconv.ParseInt(value, 10, 64)
 		if err != nil || seconds <= 0 || seconds > int64((1<<63-1)/time.Second) {

@@ -2,6 +2,8 @@ package wa
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,7 +25,7 @@ import (
 func TestFirstPairingSaveKeepsStoreRestrictions(t *testing.T) {
 	privacy.SilenceSignalLogger()
 	ctx := t.Context()
-	cfg := config.Config{TargetGroupJID: "123@g.us", DataDir: t.TempDir(), ManualHistorySync: true}
+	cfg := config.Config{TargetGroupJIDs: []string{"123@g.us", "789-123@g.us"}, DataDir: t.TempDir(), ManualHistorySync: true}
 	listener, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -48,29 +50,27 @@ func TestFirstPairingSaveKeepsStoreRestrictions(t *testing.T) {
 
 	secret := bytes.Repeat([]byte{7}, 32)
 	other := types.NewJID("456", types.GroupServer)
-	if err := device.MsgSecrets.PutMessageSecret(ctx, other, jid.ToNonAD(), "other-single", secret); err != nil {
-		t.Fatal(err)
-	}
-	if err := device.MsgSecrets.PutMessageSecret(ctx, listener.target, jid.ToNonAD(), "target-single", secret); err != nil {
-		t.Fatal(err)
-	}
-	batch := []waStore.MessageSecretInsert{
-		{Chat: other, Sender: jid.ToNonAD(), ID: "other-batch", Secret: secret},
-		{Chat: listener.target, Sender: jid.ToNonAD(), ID: "target-batch", Secret: secret},
+	var batch []waStore.MessageSecretInsert
+	for _, chat := range []types.JID{other, types.NewJID("123", types.GroupServer), types.NewJID("789-123", types.GroupServer)} {
+		if err := device.MsgSecrets.PutMessageSecret(ctx, chat, jid.ToNonAD(), "single", secret); err != nil {
+			t.Fatal(err)
+		}
+		batch = append(batch, waStore.MessageSecretInsert{Chat: chat, Sender: jid.ToNonAD(), ID: "batch", Secret: secret})
 	}
 	if err := device.MsgSecrets.PutMessageSecrets(ctx, batch); err != nil {
 		t.Fatal(err)
 	}
 	// Read below the wrapper to check what physically reached the session store.
 	underlying := device.MsgSecrets.(*privacy.ScopedMsgSecretStore).Store
-	for _, entry := range append(batch, waStore.MessageSecretInsert{Chat: other, Sender: jid.ToNonAD(), ID: "other-single"},
-		waStore.MessageSecretInsert{Chat: listener.target, Sender: jid.ToNonAD(), ID: "target-single"}) {
-		got, _, err := underlying.GetMessageSecret(ctx, entry.Chat, entry.Sender, entry.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if (entry.Chat == listener.target && !bytes.Equal(got, secret)) || (entry.Chat != listener.target && got != nil) {
-			t.Fatalf("unexpected secret scope for %s", entry.ID)
+	for _, entry := range batch {
+		for _, id := range []string{entry.ID, "single"} {
+			got, _, err := underlying.GetMessageSecret(ctx, entry.Chat, entry.Sender, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (entry.Chat != other && !bytes.Equal(got, secret)) || (entry.Chat == other && got != nil) {
+				t.Fatalf("unexpected secret scope for %s in %s", id, entry.Chat)
+			}
 		}
 	}
 }
@@ -91,7 +91,7 @@ func saveFixtureDevice(t *testing.T, device *waStore.Device, jid, lid types.JID)
 func TestEncryptedReactionUsesOuterKeyAndAlternateSenderSecret(t *testing.T) {
 	privacy.SilenceSignalLogger()
 	ctx := t.Context()
-	cfg := config.Config{TargetGroupJID: "123@g.us", DataDir: t.TempDir(), ParticipantSalt: "test-salt"}
+	cfg := config.Config{TargetGroupJIDs: []string{"123@g.us", "789@g.us"}, DataDir: t.TempDir(), ParticipantSalt: "test-salt"}
 	listener, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -115,11 +115,12 @@ func TestEncryptedReactionUsesOuterKeyAndAlternateSenderSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
-	root := types.MessageInfo{MessageSource: types.MessageSource{Chat: listener.target, Sender: authorPN}, ID: "target", Timestamp: at}
+	target := types.NewJID("789", types.GroupServer)
+	root := types.MessageInfo{MessageSource: types.MessageSource{Chat: target, Sender: authorPN}, ID: "target", Timestamp: at}
 	if err := listener.applyMessage(ctx, state, &events.Message{Info: root, Message: &waE2E.Message{Conversation: proto.String("private message")}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := device.MsgSecrets.PutMessageSecret(ctx, listener.target, authorPN, root.ID, bytes.Repeat([]byte{9}, 32)); err != nil {
+	if err := device.MsgSecrets.PutMessageSecret(ctx, target, authorPN, root.ID, bytes.Repeat([]byte{9}, 32)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -128,14 +129,14 @@ func TestEncryptedReactionUsesOuterKeyAndAlternateSenderSecret(t *testing.T) {
 		want int64
 	}{{"🔥", 1}, {"", 0}} {
 		encrypted, err := listener.cli.EncryptReaction(ctx, &root, &waE2E.ReactionMessage{
-			Key:  &waCommon.MessageKey{RemoteJID: proto.String(listener.target.String()), ID: proto.String(root.ID), Participant: proto.String(authorLID.String())},
+			Key:  &waCommon.MessageKey{RemoteJID: proto.String(target.String()), ID: proto.String(root.ID), Participant: proto.String(authorLID.String())},
 			Text: proto.String(tc.text),
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		event := &events.Message{
-			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: listener.target, Sender: reactorLID}, ID: "encrypted", Timestamp: at},
+			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: target, Sender: reactorLID}, ID: "encrypted", Timestamp: at},
 			Message: &waE2E.Message{EncReactionMessage: encrypted},
 		}
 		if err := listener.applyMessage(ctx, state, event); err != nil {
@@ -155,10 +156,10 @@ func TestEncryptedReactionUsesOuterKeyAndAlternateSenderSecret(t *testing.T) {
 	}
 }
 
-func TestListenerFiltersGroupAndNormalizesLIDAndPN(t *testing.T) {
+func TestListenerAggregatesOverlappingGroupsAndNormalizesLIDAndPN(t *testing.T) {
 	privacy.SilenceSignalLogger()
 	ctx := t.Context()
-	cfg := config.Config{TargetGroupJID: "123@g.us", DataDir: t.TempDir(), ParticipantSalt: "test-salt"}
+	cfg := config.Config{TargetGroupJIDs: []string{"123@g.us", "789@g.us"}, DataDir: t.TempDir(), ParticipantSalt: "test-salt"}
 	listener, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -173,6 +174,7 @@ func TestListenerFiltersGroupAndNormalizesLIDAndPN(t *testing.T) {
 
 	author := types.NewJID("201001234567", types.DefaultUserServer)
 	pn := types.NewJID("201001234568", types.DefaultUserServer)
+	secondAuthor := types.NewJID("201001234569", types.DefaultUserServer)
 	lid := types.NewJID("5678", types.HiddenUserServer)
 	if err := listener.cli.Store.LIDs.PutLIDMapping(ctx, lid, pn); err != nil {
 		t.Fatal(err)
@@ -194,37 +196,57 @@ func TestListenerFiltersGroupAndNormalizesLIDAndPN(t *testing.T) {
 	}
 
 	const body = "private-message-body-not-for-disk"
-	const media = "private-image-caption-not-for-disk"
+	const media = "hidden image caption never stored"
 	const otherName = "out-of-group-hint-not-for-disk"
-	message(listener.target, author, "first", "Author", &waE2E.Message{Conversation: proto.String(body)})
-	message(listener.target, author, "second", "Author", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(media)}})
+	firstGroup := types.NewJID("123", types.GroupServer)
+	secondGroup := types.NewJID("789", types.GroupServer)
+	message(firstGroup, author, "shared-id", "Author", &waE2E.Message{Conversation: proto.String(body)})
+	message(secondGroup, secondAuthor, "shared-id", "Other Author", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}})
+	message(secondGroup, author, "second", "Author", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(media)}})
 	message(types.NewJID("456", types.GroupServer), pn, "ignored", otherName, &waE2E.Message{Conversation: proto.String(body)})
-	message(listener.target, types.NewJID("3333", types.HiddenUserServer), "unresolved", "Unresolved", &waE2E.Message{Conversation: proto.String(body)})
+	message(firstGroup, types.NewJID("3333", types.HiddenUserServer), "unresolved", "Unresolved", &waE2E.Message{Conversation: proto.String(body)})
 
-	reaction := &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
-		Key:  &waCommon.MessageKey{RemoteJID: proto.String(listener.target.String()), ID: proto.String("first")},
-		Text: proto.String("😂"),
-	}}
-	message(listener.target, lid, "lid-reaction", "", reaction)
+	reaction := func(remoteJID, id string) *waE2E.Message {
+		return &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
+			Key:  &waCommon.MessageKey{RemoteJID: proto.String(remoteJID), ID: proto.String(id)},
+			Text: proto.String("😂"),
+		}}
+	}
+	message(firstGroup, lid, "lid-reaction", "Reactor", reaction(firstGroup.String(), "shared-id"))
 	pnDevice := pn
 	pnDevice.Device = 2
-	message(listener.target, pnDevice, "pn-reaction", "Reactor", reaction)
+	message(firstGroup, pnDevice, "pn-reaction", "Reactor", reaction(firstGroup.String(), "shared-id"))
+	message(secondGroup, rosterLID, "roster-reaction", "Reactor", reaction("", "shared-id"))
+	message(secondGroup, pnDevice, "cross-group-reaction", "Reactor", reaction(firstGroup.String(), "second"))
+	message(secondGroup, secondAuthor, "second-reaction", "Other Author", reaction(secondGroup.String(), "second"))
+	if got := listener.changeSeq.Load(); got != 6 {
+		t.Fatalf("change sequence = %d, want 6 state changes", got)
+	}
 
 	snapshot, err := state.BuildSnapshot(ctx, at)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapshot.Participants) != 2 {
-		t.Fatalf("expected one author and one reactor, got %+v", snapshot.Participants)
+	if len(snapshot.Participants) != 3 {
+		t.Fatalf("expected three participants across groups, got %+v", snapshot.Participants)
 	}
-	const authorKey = "a8bb77fe818ccc9292eb9b0834b8d40d"
+	authorKey := privacy.ParticipantKey(cfg.ParticipantSalt, author.String())
+	secondAuthorKey := privacy.ParticipantKey(cfg.ParticipantSalt, secondAuthor.String())
+	reactorKey := privacy.ParticipantKey(cfg.ParticipantSalt, pn.String())
+	wantTotals := map[string]int64{authorKey: 2, secondAuthorKey: 1, reactorKey: 0}
 	for _, participant := range snapshot.Participants {
-		if participant.ParticipantKey == authorKey {
-			if participant.TodayReacts != 1 || participant.AllTimeReacts != 1 {
-				t.Fatalf("reaction split across PN and LID: %+v", snapshot.Participants)
-			}
-		} else if participant.ParticipantKey != privacy.ParticipantKey(cfg.ParticipantSalt, pn.String()) || participant.PushNameHint != "Reactor" {
+		want, ok := wantTotals[participant.ParticipantKey]
+		if !ok || participant.TodayReacts != want || participant.AllTimeReacts != want {
 			t.Fatalf("unexpected participant: %+v", participant)
+		}
+	}
+	wantTeasers := map[string]string{"priva...": authorKey, "hidde...": authorKey, "[photo]": secondAuthorKey}
+	if len(snapshot.TopMessagesToday) != len(wantTeasers) {
+		t.Fatalf("unexpected top messages: %+v", snapshot.TopMessagesToday)
+	}
+	for _, message := range snapshot.TopMessagesToday {
+		if wantTeasers[message.Snippet] != message.AuthorKey || message.Reacts != 1 {
+			t.Fatalf("unexpected top message: %+v", message)
 		}
 	}
 	if err := state.Close(); err != nil {
@@ -234,9 +256,70 @@ func TestListenerFiltersGroupAndNormalizesLIDAndPN(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, raw := range []string{body, media, otherName, author.User, pn.User} {
+	for _, raw := range []string{body, media, otherName, author.User, pn.User, secondAuthor.User} {
 		if bytes.Contains(disk, []byte(raw)) {
 			t.Fatalf("raw input was persisted: %q", raw)
 		}
 	}
+}
+
+func TestOpenRejectsAnInvalidGroupAmongValidTargets(t *testing.T) {
+	cfg := config.Config{TargetGroupJIDs: []string{"123@g.us", "123@s.whatsapp.net"}, DataDir: t.TempDir()}
+	listener, err := Open(t.Context(), cfg)
+	if err == nil {
+		listener.Close()
+		t.Fatal("accepted a non-group target JID")
+	}
+}
+
+func TestMessageSnippetExtractsTextAndMediaTags(t *testing.T) {
+	for _, tc := range []struct {
+		message *waE2E.Message
+		want    string
+	}{
+		{&waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("hello world")}}, "hello..."},
+		{&waE2E.Message{VideoMessage: &waE2E.VideoMessage{Caption: proto.String("i am going out")}}, "i am go..."},
+		{&waE2E.Message{VideoMessage: &waE2E.VideoMessage{}}, "[video]"},
+		{&waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{Caption: proto.String("notes from today")}}, "notes..."},
+		{&waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{Caption: proto.String(" \n ")}}, "[file]"},
+		{&waE2E.Message{StickerMessage: &waE2E.StickerMessage{}}, "[sticker]"},
+		{&waE2E.Message{AudioMessage: &waE2E.AudioMessage{PTT: proto.Bool(true)}}, "[voice]"},
+		{&waE2E.Message{AudioMessage: &waE2E.AudioMessage{}}, "[audio]"},
+		{&waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("https://example.com")}}, ""},
+	} {
+		if got := messageSnippet(tc.message); got != tc.want {
+			t.Errorf("messageSnippet(%v) = %q, want %q", tc.message, got, tc.want)
+		}
+	}
+}
+
+func TestSnapshotPushRetriesChangesAndSendsHeartbeatAndNewDate(t *testing.T) {
+	var state snapshotPushState
+	var calls int
+	var pushErr error
+	push := func(context.Context) error {
+		calls++
+		return pushErr
+	}
+	const date = "2026-12-04"
+	check := func(at time.Time, seq uint64, dateKey string, wantCalls int) {
+		t.Helper()
+		if err := state.pushIfDue(t.Context(), at, seq, dateKey, push); err != pushErr || calls != wantCalls {
+			t.Fatalf("seq=%d date=%s: got %d calls and %v, want %d calls and %v", seq, dateKey, calls, err, wantCalls, pushErr)
+		}
+	}
+	check(time.Now(), 0, date, 1)
+	initial := state.lastPushAt
+	check(initial.Add(time.Second), 0, date, 1)
+	pushErr = errors.New("temporary ingest failure")
+	check(initial.Add(2*time.Second), 1, date, 2)
+	if state.lastPushedSeq != 0 || state.lastPushAt != initial || state.lastDateKey != date {
+		t.Fatal("failed push advanced successful push state")
+	}
+	pushErr = nil
+	check(initial.Add(3*time.Second), 1, date, 3)
+	check(state.lastPushAt.Add(59*time.Second), 1, date, 3)
+	check(state.lastPushAt.Add(60*time.Second), 1, date, 4)
+	check(state.lastPushAt.Add(time.Second), 1, "2026-12-05", 5)
+	check(state.lastPushAt.Add(time.Second), 1, "2026-12-05", 5)
 }

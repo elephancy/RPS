@@ -82,6 +82,38 @@ class ApiModelsTest {
     }
 
     @Test
+    fun groupReactionLeaderboardDecodesTopMessagesAndDefaultsMissingLists() {
+        val baseFields = """
+            "dateKey":"2026-12-04","timezone":"Africa/Cairo","nextResetAt":"2026-12-04T22:00:00Z",
+            "dailyPrizes":[],"tiePolicy":"split","entries":[]
+        """
+        val legacy = decode<ReactionLeaderboard>("""{$baseFields}""")
+        assertTrue(legacy.topMessagesToday.isEmpty())
+        assertTrue(legacy.topMessagesAllTime.isEmpty())
+
+        val withMessages = decode<ReactionLeaderboard>(
+            """{$baseFields,
+                "topMessagesToday":[{"authorKey":"member-1","displayName":"rubius","linkedUsername":"player",
+                    "profileImage":"/assets/avatar.png","snippet":"i am go...","reacts":14,"dateKey":"2026-12-04"}],
+                "topMessagesAllTime":[{"displayName":"Member #2","snippet":"another message","reacts":42},{}]}"""
+        )
+        assertEquals(
+            GroupReactionTopMessage(
+                authorKey = "member-1", displayName = "rubius", linkedUsername = "player",
+                profileImage = "/assets/avatar.png", snippet = "i am go...", reacts = 14, dateKey = "2026-12-04"
+            ),
+            withMessages.topMessagesToday.single()
+        )
+        assertEquals(
+            listOf(
+                GroupReactionTopMessage(displayName = "Member #2", snippet = "another message", reacts = 42),
+                GroupReactionTopMessage()
+            ),
+            withMessages.topMessagesAllTime
+        )
+    }
+
+    @Test
     fun crashStartKeepsThePointHiddenAndSettlementAllowsABust() {
         val start = decode<CrashStartResponse>(
             """{"sessionId":"crash-1","bet":100,"autoCashout":null,

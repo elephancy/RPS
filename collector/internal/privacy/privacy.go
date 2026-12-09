@@ -40,18 +40,51 @@ func PushNameHint(raw string) string {
 	return name
 }
 
+var identifyingText = regexp.MustCompile(`(?i)(?:https?://|www\.)\S*|[\p{L}\p{N}_.:+-]+@(?:s\.whatsapp\.net|c\.us|g\.us|lid|broadcast|newsletter|bot|hosted(?:\.lid)?|interop|msgr)\b|[+(]?\p{Nd}(?:[ ()+.\-\p{Pd}]*\p{Nd}){6,}`)
+
+// MessageTeaser keeps at most five non-space runes from redacted message text.
+func MessageTeaser(text string) string {
+	text = strings.Map(func(r rune) rune {
+		if !unicode.IsSpace(r) && (unicode.IsControl(r) || unicode.In(r, unicode.Cf)) {
+			return -1
+		}
+		return r
+	}, text)
+	text = strings.Join(strings.Fields(text), " ")
+	if match := identifyingText.FindStringIndex(text); match != nil {
+		if strings.TrimFunc(text[:match[0]], func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+		}) == "" {
+			return ""
+		}
+		text = strings.Join(strings.Fields(identifyingText.ReplaceAllString(text, " ")), " ")
+	}
+	runes := []rune(text)
+	nonSpace := 0
+	for i, r := range runes {
+		if !unicode.IsSpace(r) {
+			nonSpace++
+			if nonSpace == 5 && i+1 < len(runes) {
+				return string(runes[:i+1]) + "..."
+			}
+		}
+	}
+	return text
+}
+
 // ScopedMsgSecretStore only retains secrets needed to decrypt target-group reactions.
-// An empty target disables message-secret storage for discovery mode.
+// An empty target set disables message-secret storage for discovery mode.
 type ScopedMsgSecretStore struct {
-	Store          store.MsgSecretStore
-	LIDs           store.LIDStore
-	TargetGroupJID string
+	Store           store.MsgSecretStore
+	LIDs            store.LIDStore
+	TargetGroupJIDs map[string]struct{}
 }
 
 var _ store.MsgSecretStore = (*ScopedMsgSecretStore)(nil)
 
 func (s *ScopedMsgSecretStore) includes(chat types.JID) bool {
-	return s.TargetGroupJID != "" && chat.String() == s.TargetGroupJID
+	_, included := s.TargetGroupJIDs[chat.String()]
+	return included
 }
 
 func (s *ScopedMsgSecretStore) PutMessageSecret(ctx context.Context, chat, sender types.JID, id types.MessageID, secret []byte) error {

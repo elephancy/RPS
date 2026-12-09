@@ -86,24 +86,29 @@ export function useReactionBoard() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const request = useRef(null);
+  const hasData = useRef(false);
 
-  const refresh = useCallback(async () => {
-    if (request.current) return;
+  const refresh = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) setLoading(true);
+    if (request.current) {
+      if (silent) return;
+      request.current.abort();
+    }
     const controller = new AbortController();
     request.current = controller;
-    setLoading(true);
     try {
       const res = await fetch(API_BASE + reactionEndpoint, { signal: controller.signal });
       if (!res.ok) throw new Error('Reaction board unavailable');
       const next = await res.json();
       if (!Array.isArray(next?.entries)) throw new Error('Invalid reaction board');
       if (!controller.signal.aborted) {
+        hasData.current = true;
         setData(next);
         setUpdatedAt(Date.now());
         setError(false);
       }
     } catch {
-      if (!controller.signal.aborted) setError(true);
+      if (!controller.signal.aborted && (!silent || !hasData.current)) setError(true);
     } finally {
       if (request.current === controller) {
         request.current = null;
@@ -113,15 +118,22 @@ export function useReactionBoard() {
   }, []);
 
   useEffect(() => {
-    refresh();
-    const poll = () => {
-      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        refresh();
-      }
+    let timer;
+    const startPolling = () => {
+      timer = setInterval(() => {
+        if (document.visibilityState === 'visible') refresh({ silent: true });
+      }, 1_000);
     };
-    const timer = setInterval(poll, 5_000);
+    if (document.visibilityState === 'visible') {
+      refresh();
+      startPolling();
+    }
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') refresh();
+      clearInterval(timer);
+      if (document.visibilityState === 'visible') {
+        refresh({ silent: true });
+        startPolling();
+      }
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
@@ -246,6 +258,7 @@ function ReactionBoard({ isGuest }) {
   const winners = payout?.winners ?? [];
   const podium = standings.filter(entry => entry.rank <= 3).slice(0, 3);
   const prizes = data?.dailyPrizes ?? [];
+  const topMessages = (period === 'todayReacts' ? data?.topMessagesToday : data?.topMessagesAllTime) ?? [];
   const podiumStyles = ['border-amber-300/25 text-amber-100', 'border-cyan-300/25 text-cyan-100', 'border-orange-300/25 text-orange-100'];
 
   return (
@@ -258,7 +271,7 @@ function ReactionBoard({ isGuest }) {
       )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Pills label="Reaction ranking period" options={periods} value={period} onChange={setPeriod} />
-        <button type="button" onClick={refresh} disabled={loading} aria-label="Reload reaction standings" title="Reload reaction standings"
+        <button type="button" onClick={() => refresh()} disabled={loading} aria-label="Reload reaction standings" title="Reload reaction standings"
           className="btn-secondary inline-flex items-center px-3 py-2 disabled:opacity-50">
           <RefreshCw size={17} className={loading ? 'motion-safe:animate-spin' : ''} aria-hidden="true" />
         </button>
@@ -300,6 +313,21 @@ function ReactionBoard({ isGuest }) {
               ) : <p className="mt-2 text-sm text-white/65">Today’s prizes are unavailable.</p>}
             </section>
           </div>
+          {topMessages.length ? (
+            <section className="glass-card overflow-hidden p-4 sm:p-5" aria-labelledby="top-reacted-messages">
+              <h2 id="top-reacted-messages" className="mb-3 flex items-center gap-2 font-bold text-cyan-100"><Flame size={18} aria-hidden="true" /> Top Reacted Messages</h2>
+              <ul className="divide-y divide-white/10">
+                {topMessages.map((message, index) => (
+                  <li key={message.messageKey ?? message._id ?? index} className="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                    <p className="min-w-0 break-words text-sm text-white/75">
+                      <span className="font-bold text-white"><ReactionName entry={message} rank={index + 1} /></span>: {message.snippet}
+                    </p>
+                    <span className="shrink-0 rounded-full border border-cyan-200/20 bg-cyan-300/10 px-2.5 py-1 text-xs font-bold tabular-nums text-cyan-100">{formatNumber(message.reacts)} reacts</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : <p className="px-1 text-xs text-white/50">Top reacted message teasers will appear here as reactions roll in.</p>}
           {standings.length ? (
             <>
               <ol aria-label="Reaction podium" className="grid gap-2 sm:grid-cols-3">

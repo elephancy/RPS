@@ -5,7 +5,8 @@ const economyBots = require('../config/economyBots');
 const TRANSACTIONAL_MODELS = [
   'UserCard', 'UserHistory', 'Bet', 'Prediction', 'BetRequest', 'Auction', 'BossRaid', 'EconomyEvent',
   'Guild', 'Loan', 'InsurancePolicy', 'Stake', 'Trade', 'Log', 'ActivityFeed', 'CrashSession',
-  'MinefieldSession', 'RPSChallenge', 'GameProgress', 'GroupReactionPayout', 'TowerSession', 'VisualPuzzleSession', 'VisualPuzzleStats',
+  'MinefieldSession', 'RPSChallenge', 'GameProgress', 'GroupReactionPayout', 'GroupReactionParticipant',
+  'TowerSession', 'VisualPuzzleSession', 'VisualPuzzleStats',
 ];
 const RETIRED_COLLECTIONS = [
   'critters', 'critterspecies', 'cosmeticitems', 'petitems', 'pendingbreeds',
@@ -63,11 +64,19 @@ const RETIRED_USER_FIELDS = {
 const RETIRED_TASK = { goalType: 'clickFrenzyClicks' };
 const RETIRED_ACHIEVEMENT = { criteria: 'clickFrenzyClicks' };
 
-async function runReset({ dryRun = true, startingBalance = 1000, mongooseInstance = mongoose } = {}) {
+function usernamePatterns(usernames) {
+  if (!Array.isArray(usernames) || !usernames.length || usernames.some(name => typeof name !== 'string' || !name.trim())) {
+    throw new Error('--wipe-users-except requires a comma-separated list of usernames');
+  }
+  return usernames.map(name => new RegExp('^' + name.trim().replace(/[.*+?^{}()|[\]\\]/g, '\\$&') + '$', 'i'));
+}
+
+async function runReset({ dryRun = true, startingBalance = 1000, wipeUsersExcept, mongooseInstance = mongoose } = {}) {
   if (typeof dryRun !== 'boolean') throw new TypeError('dryRun must be a boolean');
   if (!Number.isSafeInteger(startingBalance) || startingBalance < 0) {
     throw new RangeError('Starting balance must be a nonnegative safe integer');
   }
+  const preserved = wipeUsersExcept === undefined ? null : usernamePatterns(wipeUsersExcept);
   const db = mongooseInstance.connection.db;
   if (!db) throw new Error('A connected database is required');
 
@@ -76,6 +85,7 @@ async function runReset({ dryRun = true, startingBalance = 1000, mongooseInstanc
   const users = db.collection('users');
   const bots = { isBot: true };
   const humans = { isBot: { $ne: true } };
+  const humansToDelete = preserved && { ...humans, username: { $nin: preserved } };
   async function counts(names) {
     return Promise.all(names.map(async name => ({
       name,
@@ -84,16 +94,18 @@ async function runReset({ dryRun = true, startingBalance = 1000, mongooseInstanc
     })));
   }
 
-  const [humanUsers, botUsers, collectionsToClear, legacyCollectionsToDrop] = await Promise.all([
+  const [humanUsers, botUsers, usersToDelete, collectionsToClear, legacyCollectionsToDrop] = await Promise.all([
     users.countDocuments(humans),
     users.countDocuments(bots),
+    humansToDelete ? users.countDocuments(humansToDelete) : 0,
     counts(TRANSACTIONAL_MODELS.map(name => collectionName(name))),
     counts(RETIRED_COLLECTIONS),
   ]);
   const report = {
     dryRun,
     startingBalance,
-    usersPreserved: humanUsers + botUsers,
+    usersPreserved: humanUsers + botUsers - usersToDelete,
+    usersToDelete,
     humanUsers,
     botUsers,
     collectionsToClear,
@@ -102,14 +114,21 @@ async function runReset({ dryRun = true, startingBalance = 1000, mongooseInstanc
   console.log(JSON.stringify(report, null, 2));
   if (dryRun) return report;
 
-  const resetUpdate = balance => ({
-    $set: { ...RESET_FIELDS, balance, updatedAt: new Date() },
-    $unset: RETIRED_USER_FIELDS,
+  const resetUpdate = (balance, extraFields) => ({
+    $set: { ...RESET_FIELDS, balance, updatedAt: new Date(), ...extraFields },
+    $unset: preserved ? { ...RETIRED_USER_FIELDS, lastLoginDate: '' } : RETIRED_USER_FIELDS,
   });
-  if (humanUsers) await users.updateMany(humans, resetUpdate(startingBalance));
-
-  // Keep existing bot accounts and profiles and restore their configured bankrolls.
-  if (botUsers) {
+  if (preserved) {
+    const keptHumans = { ...humans, username: { $in: preserved } };
+    const adminRoles = ['admin', 'global-admin'];
+    await users.updateMany({ ...keptHumans, role: { $in: adminRoles } },
+      resetUpdate(startingBalance, { loginCount: 0, onboardingCompleted: true }));
+    await users.updateMany({ ...keptHumans, role: { $nin: adminRoles } },
+      resetUpdate(startingBalance, { loginCount: 0 }));
+    await users.updateMany(bots, resetUpdate(startingBalance, { loginCount: 0, 'botProfile.lastSimulatedAt': null }));
+  } else {
+    if (humanUsers) await users.updateMany(humans, resetUpdate(startingBalance));
+    // Retain the configured bot bankrolls for the account-preserving reset.
     for await (const bot of users.find(bots, { projection: { username: 1 } })) {
       await users.updateOne({ _id: bot._id, isBot: true }, resetUpdate(BOT_BALANCES.get(bot.username) ?? 800));
     }
@@ -117,6 +136,17 @@ async function runReset({ dryRun = true, startingBalance = 1000, mongooseInstanc
 
   for (const { name, exists } of collectionsToClear) {
     if (exists) await db.collection(name).deleteMany({});
+  }
+  const configCollection = collectionName('GroupReactionConfig');
+  if (existing.has(configCollection)) {
+    await db.collection(configCollection).updateMany({}, { $set: {
+      lastIngestedAt: null,
+      lastIngestDateKey: '',
+      latestSnapshotAt: null,
+      topMessagesTodayDateKey: '',
+      topMessagesToday: [],
+      topMessagesAllTime: [],
+    } });
   }
   for (const { name } of report.legacyCollectionsToDrop) {
     try {
@@ -134,16 +164,26 @@ async function runReset({ dryRun = true, startingBalance = 1000, mongooseInstanc
     await collection.deleteMany(retired);
     await collection.updateMany({}, { $set: { [claims]: [] } });
   }
+  if (humansToDelete) await users.deleteMany(humansToDelete);
   return report;
 }
 
-async function main(args) {
+function parseResetArgs(args) {
   const options = {};
   for (const arg of args) {
     if (arg === '--execute') options.dryRun = false;
     else if (/^--starting-balance=\d+$/.test(arg)) options.startingBalance = Number(arg.split('=')[1]);
+    else if (arg.startsWith('--wipe-users-except=')) {
+      options.wipeUsersExcept = arg.slice('--wipe-users-except='.length).split(',');
+      usernamePatterns(options.wipeUsersExcept);
+    }
     else throw new Error(`Unknown or invalid argument: ${arg}`);
   }
+  return options;
+}
+
+async function main(args) {
+  const options = parseResetArgs(args);
   require('dotenv').config({ path: path.join(__dirname, '../.env') });
   if (!process.env.MONGO_URI) throw new Error('MONGO_URI is required');
 
@@ -163,4 +203,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { runReset };
+module.exports = { parseResetArgs, runReset };

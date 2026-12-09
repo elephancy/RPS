@@ -28,16 +28,19 @@ func Run(ctx context.Context, client *ingest.Client, salt string) error {
 	}
 	now := time.Now()
 	emojis := []string{"👍", "😂", "🔥", "❤️", "👀"}
+	chats := []string{"100@g.us", "200@g.us"}
+	messages := []string{"Good morning", "Game night", "Coffee break", "Great news", "Hello everyone", "Movie time", "Lunch plans", "Well played"}
 	for round := 0; round < 3; round++ {
 		for i, author := range participants {
-			messageID := fmt.Sprintf("demo-%d-%d", round, i)
+			chat := chats[i%len(chats)]
+			messageID := fmt.Sprintf("demo-%d-%d", round, i/len(chats))
 			sentAt := now.Add(-time.Duration(3-round) * time.Minute)
-			if err := state.RecordMessage(ctx, messageID, author, sentAt); err != nil {
+			if _, err := state.RecordMessage(ctx, chat, messageID, author, sentAt, privacy.MessageTeaser(messages[i])); err != nil {
 				return err
 			}
 			for j := 1; j <= (i+round)%5+1; j++ {
 				reactor := participants[(i+j)%len(participants)]
-				if err := state.ApplyReaction(ctx, messageID, reactor, emojis[(i+j)%len(emojis)], sentAt.Add(time.Duration(j)*time.Second)); err != nil {
+				if _, err := state.ApplyReaction(ctx, chat, messageID, reactor, emojis[(i+j)%len(emojis)], sentAt.Add(time.Duration(j)*time.Second)); err != nil {
 					return err
 				}
 			}
@@ -45,8 +48,9 @@ func Run(ctx context.Context, client *ingest.Client, salt string) error {
 	}
 
 	const toggleID = "demo-spam-toggle"
+	toggleChat := chats[0]
 	author, reactor := participants[0], participants[1]
-	if err := state.RecordMessage(ctx, toggleID, author, now); err != nil {
+	if _, err := state.RecordMessage(ctx, toggleChat, toggleID, author, now, "[photo]"); err != nil {
 		return err
 	}
 	before, err := state.BuildSnapshot(ctx, now)
@@ -54,10 +58,10 @@ func Run(ctx context.Context, client *ingest.Client, salt string) error {
 		return err
 	}
 	for range 250 {
-		if err := state.ApplyReaction(ctx, toggleID, reactor, "🔥", now); err != nil {
+		if _, err := state.ApplyReaction(ctx, toggleChat, toggleID, reactor, "🔥", now); err != nil {
 			return err
 		}
-		if err := state.ApplyReaction(ctx, toggleID, reactor, "", now); err != nil {
+		if _, err := state.ApplyReaction(ctx, toggleChat, toggleID, reactor, "", now); err != nil {
 			return err
 		}
 	}
@@ -65,10 +69,10 @@ func Run(ctx context.Context, client *ingest.Client, salt string) error {
 	if err != nil {
 		return err
 	}
-	if err := state.ApplyReaction(ctx, toggleID, reactor, "👍", now); err != nil {
+	if _, err := state.ApplyReaction(ctx, toggleChat, toggleID, reactor, "👍", now); err != nil {
 		return err
 	}
-	if err := state.ApplyReaction(ctx, toggleID, reactor, "😂", now); err != nil {
+	if _, err := state.ApplyReaction(ctx, toggleChat, toggleID, reactor, "😂", now); err != nil {
 		return err
 	}
 	active, err := state.BuildSnapshot(ctx, now)

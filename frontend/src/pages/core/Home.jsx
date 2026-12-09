@@ -109,6 +109,7 @@ export default function Home() {
   const { data: reactions, loading: reactionsLoading } = useReactionBoard();
   const feed = useActivityFeed(token);
   const crown = getReactionStandings(reactions)[0];
+  const topMessage = reactions?.topMessagesToday?.[0];
   const prizePool = reactions?.dailyPrizes?.reduce((total, prize) => total + Number(prize), 0);
 
   useEffect(() => {
@@ -157,6 +158,11 @@ export default function Home() {
               </div>
             ) : (
               <p className="my-4 text-sm text-white/70">{reactions ? 'The crown is open. No reactions today yet.' : reactionsLoading ? 'Loading today’s crown…' : 'Today’s crown is currently unavailable.'}</p>
+            )}
+            {topMessage && (
+              <p className="mb-4 break-words rounded-xl border border-amber-200/15 bg-black/20 px-3 py-2.5 text-sm text-white/75">
+                <span className="font-semibold text-amber-100"><ReactionName entry={topMessage} rank={1} /></span>: {topMessage.snippet} {'\u00b7'} {Number(topMessage.reacts ?? 0).toLocaleString()} reacts
+              </p>
             )}
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-white/75">
               {prizePool != null && <span><strong className="text-amber-100">{prizePool.toLocaleString()} coins</strong> daily prize pool</span>}

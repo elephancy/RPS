@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -77,8 +79,14 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer listener.Close()
-	scope := privacy.ParticipantKey(cfg.ParticipantSalt, "reaction-state:"+cfg.TargetGroupJID)
-	state, err := store.Open(ctx, filepath.Join(cfg.DataDir, "reactions-"+scope+".sqlite"))
+	sortedJIDs := slices.Clone(cfg.TargetGroupJIDs)
+	slices.Sort(sortedJIDs)
+	scope := privacy.ParticipantKey(cfg.ParticipantSalt, "reaction-state:"+strings.Join(sortedJIDs, ","))
+	var legacyChatJID string
+	if len(sortedJIDs) == 1 {
+		legacyChatJID = sortedJIDs[0]
+	}
+	state, err := store.OpenWithLegacyChat(ctx, filepath.Join(cfg.DataDir, "reactions-"+scope+".sqlite"), legacyChatJID)
 	if err != nil {
 		return errors.New("could not initialize reaction database")
 	}

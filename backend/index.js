@@ -8,7 +8,7 @@ const cron = require('node-cron');
 
 dotenv.config();
 
-const runStoreSeeder = require('./seeders/storeSeeder');
+const { pruneOrphanedInventory } = require('./seeders/storeSeeder');
 const { uploadsDir } = require('./utils/uploadStorage');
 
 const authRoutes = require('./routes/auth');
@@ -114,11 +114,9 @@ async function startServer() {
       '0 0 * * *',
       async () => {
         try {
-          console.log('Running daily store seeder...');
-          await runStoreSeeder();
-          console.log('Store seeder completed.');
+          await pruneOrphanedInventory();
         } catch (err) {
-          console.error('Store seeder failed:', err);
+          console.error('Store inventory cleanup failed:', err);
         }
       },
       {
