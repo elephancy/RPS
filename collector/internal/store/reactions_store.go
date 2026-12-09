@@ -234,6 +234,63 @@ func (s *ReactionsStore) withParticipant(ctx context.Context, participant Partic
 	return participantRows > 0 || changedRows > 0, nil
 }
 
+func (s *ReactionsStore) EnsureParticipants(ctx context.Context, participants []Participant, at time.Time) (bool, error) {
+	if len(participants) == 0 {
+		return false, nil
+	}
+	if at.IsZero() {
+		return false, errors.New("incomplete participant timestamp")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var changed int64
+	for _, participant := range participants {
+		if participant.Key == "" {
+			continue
+		}
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO participants (participant_key, push_name_hint, updated_at) VALUES (?, ?, ?)
+			ON CONFLICT (participant_key) DO UPDATE SET
+			    push_name_hint = excluded.push_name_hint,
+			    updated_at = excluded.updated_at
+			WHERE excluded.push_name_hint <> '' AND excluded.push_name_hint <> participants.push_name_hint
+			  AND excluded.updated_at >= participants.updated_at`,
+			participant.Key, privacy.PushNameHint(participant.Hint), at.Unix())
+		if err != nil {
+			return false, err
+		}
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		changed += rows
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return changed > 0, nil
+}
+
+func (s *ReactionsStore) UpdatePushName(ctx context.Context, participant Participant, at time.Time) (bool, error) {
+	hint := privacy.PushNameHint(participant.Hint)
+	if participant.Key == "" || hint == "" || at.IsZero() {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE participants
+		SET push_name_hint = ?, updated_at = ?
+		WHERE participant_key = ? AND push_name_hint <> ? AND updated_at <= ?`,
+		hint, at.Unix(), participant.Key, hint, at.Unix())
+	if err != nil {
+		return false, err
+	}
+	rows, err := res.RowsAffected()
+	return rows > 0, err
+}
+
 func (s *ReactionsStore) BuildSnapshot(ctx context.Context, now time.Time) (Snapshot, error) {
 	snapshot := Snapshot{DateKey: s.dateKey(now), GeneratedAt: now.UTC(), Participants: []ParticipantTotal{}}
 	tx, err := s.db.BeginTx(ctx, nil)

@@ -248,6 +248,10 @@ func (l *Listener) Run(ctx context.Context, phone string, terminal io.Writer, st
 			if err := l.applyMessage(ctx, state, event); err != nil && ctx.Err() == nil {
 				notify(errors.New("could not update reaction state"))
 			}
+		case *events.PushName:
+			if err := l.applyPushName(ctx, state, event); err != nil && ctx.Err() == nil {
+				notify(errors.New("could not update reaction state"))
+			}
 		case events.PermanentDisconnect:
 			notify(errors.New("WhatsApp disconnected permanently"))
 		case *events.Connected:
@@ -264,7 +268,7 @@ func (l *Listener) Run(ctx context.Context, phone string, terminal io.Writer, st
 	rosterDone := make(chan struct{})
 	go func() {
 		defer close(rosterDone)
-		l.runRosterRefresh(rosterCtx, refresh)
+		l.runRosterRefresh(rosterCtx, state, refresh)
 	}()
 	defer func() {
 		cancelRoster()
@@ -312,10 +316,10 @@ func (s *snapshotPushState) pushIfDue(ctx context.Context, now time.Time, seq ui
 	return nil
 }
 
-func (l *Listener) runRosterRefresh(ctx context.Context, refresh <-chan struct{}) {
+func (l *Listener) runRosterRefresh(ctx context.Context, state *store.ReactionsStore, refresh <-chan struct{}) {
 	rosterTicks := time.NewTicker(30 * time.Minute)
 	defer rosterTicks.Stop()
-	rosters := make(map[types.JID]map[types.JID]types.JID, len(l.targets))
+	rosters := make(map[types.JID]rosterSnapshot, len(l.targets))
 	for {
 		select {
 		case <-ctx.Done():
@@ -326,30 +330,62 @@ func (l *Listener) runRosterRefresh(ctx context.Context, refresh <-chan struct{}
 				continue
 			}
 		}
-		l.refreshRoster(ctx, rosters)
+		l.refreshRoster(ctx, state, rosters)
 	}
 }
 
-func (l *Listener) refreshRoster(ctx context.Context, rosters map[types.JID]map[types.JID]types.JID) {
+type rosterSnapshot struct {
+	pns     map[types.JID]types.JID
+	members map[types.JID]struct{}
+}
+
+func (l *Listener) refreshRoster(ctx context.Context, state *store.ReactionsStore, rosters map[types.JID]rosterSnapshot) {
 	for target := range l.targets {
 		queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		info, err := l.cli.GetGroupInfo(queryCtx, target)
 		cancel()
 		if err == nil {
-			rosters[target] = rosterMappings(info.Participants)
+			rosters[target] = rosterFromParticipants(info.Participants)
 		}
 	}
+	l.applyRosters(ctx, state, rosters, time.Now())
+}
+
+func (l *Listener) applyRosters(ctx context.Context, state *store.ReactionsStore, rosters map[types.JID]rosterSnapshot, at time.Time) {
 	pns := make(map[types.JID]types.JID)
+	members := make(map[types.JID]struct{})
 	for _, roster := range rosters {
-		maps.Copy(pns, roster)
+		maps.Copy(pns, roster.pns)
+		maps.Copy(members, roster.members)
 	}
 	l.rosterMu.Lock()
 	l.rosterPNs = pns
 	l.rosterMu.Unlock()
+
+	if state == nil || len(members) == 0 {
+		return
+	}
+	var ownPN types.JID
+	if l.cli != nil && l.cli.Store != nil && l.cli.Store.ID != nil {
+		ownPN = l.cli.Store.ID.ToNonAD()
+	}
+	seeded := make([]store.Participant, 0, len(members))
+	for member := range members {
+		if !ownPN.IsEmpty() && member == ownPN {
+			continue
+		}
+		seeded = append(seeded, store.Participant{Key: privacy.ParticipantKey(l.salt, member.String())})
+	}
+	if changed, err := state.EnsureParticipants(ctx, seeded, at); err == nil && changed {
+		l.changeSeq.Add(1)
+	}
 }
 
-func rosterMappings(participants []types.GroupParticipant) map[types.JID]types.JID {
-	pns := make(map[types.JID]types.JID, len(participants))
+func rosterFromParticipants(participants []types.GroupParticipant) rosterSnapshot {
+	snap := rosterSnapshot{
+		pns:     make(map[types.JID]types.JID, len(participants)),
+		members: make(map[types.JID]struct{}, len(participants)),
+	}
 	for _, member := range participants {
 		lid, pn := member.LID, member.PhoneNumber
 		switch member.JID.Server {
@@ -362,11 +398,37 @@ func rosterMappings(participants []types.GroupParticipant) map[types.JID]types.J
 				pn = member.JID
 			}
 		}
-		if lid.Server == types.HiddenUserServer && lid.User != "" && pn.Server == types.DefaultUserServer && pn.User != "" {
-			pns[lid.ToNonAD()] = pn.ToNonAD()
+		if pn.Server == types.DefaultUserServer && pn.User != "" {
+			canonical := pn.ToNonAD()
+			snap.members[canonical] = struct{}{}
+			if lid.Server == types.HiddenUserServer && lid.User != "" {
+				snap.pns[lid.ToNonAD()] = canonical
+			}
 		}
 	}
-	return pns
+	return snap
+}
+
+func (l *Listener) applyPushName(ctx context.Context, state *store.ReactionsStore, event *events.PushName) error {
+	if state == nil || event == nil || strings.TrimSpace(event.NewPushName) == "" {
+		return nil
+	}
+	sender := l.canonicalSender(ctx, event.JID, event.JIDAlt)
+	if sender.IsEmpty() {
+		return nil
+	}
+	at := time.Now()
+	if event.Message != nil && !event.Message.Timestamp.IsZero() {
+		at = event.Message.Timestamp
+	}
+	changed, err := state.UpdatePushName(ctx, store.Participant{
+		Key:  privacy.ParticipantKey(l.salt, sender.String()),
+		Hint: event.NewPushName,
+	}, at)
+	if err == nil && changed {
+		l.changeSeq.Add(1)
+	}
+	return err
 }
 
 func (l *Listener) canonicalSender(ctx context.Context, sender, alt types.JID) types.JID {

@@ -316,3 +316,43 @@ func TestOpenMigratesLegacyMessagesAndKeepsTheirReactions(t *testing.T) {
 	reopened := testStore(t, path)
 	totals(t, reopened, sentAt, author.Key, 1, 1)
 }
+
+func TestEnsureParticipantsSeedsRosterAndUpdatePushNameRefreshesExistingMembers(t *testing.T) {
+	ctx := t.Context()
+	state := testStore(t, ":memory:")
+	changed, err := state.EnsureParticipants(ctx, []Participant{
+		makeParticipant("m1", ""),
+		makeParticipant("m2", "Rubius"),
+	}, sentAt)
+	if err != nil || !changed {
+		t.Fatalf("initial ensure failed: changed=%v err=%v", changed, err)
+	}
+	// Repeating the same roster without new hints must not mark a change.
+	changed, err = state.EnsureParticipants(ctx, []Participant{
+		makeParticipant("m1", ""),
+		makeParticipant("m2", ""),
+	}, sentAt.Add(time.Minute))
+	if err != nil || changed {
+		t.Fatalf("idempotent ensure reported change: changed=%v err=%v", changed, err)
+	}
+	// PushName updates existing participants and ignores unknown keys.
+	changed, err = state.UpdatePushName(ctx, makeParticipant("m1", "Safwat"), sentAt.Add(2*time.Minute))
+	if err != nil || !changed {
+		t.Fatalf("expected pushname update for existing participant: changed=%v err=%v", changed, err)
+	}
+	changed, err = state.UpdatePushName(ctx, makeParticipant("stranger", "Outside"), sentAt.Add(3*time.Minute))
+	if err != nil || changed {
+		t.Fatalf("unexpected pushname update for unknown participant: changed=%v err=%v", changed, err)
+	}
+	snapshot, err := state.BuildSnapshot(ctx, sentAt.Add(3*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, row := range snapshot.Participants {
+		got[row.ParticipantKey] = row.PushNameHint
+	}
+	if len(got) != 2 || got["m1"] != "Safwat" || got["m2"] != "Rubius" {
+		t.Fatalf("unexpected roster snapshot: %+v", got)
+	}
+}

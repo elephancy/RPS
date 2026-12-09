@@ -11,7 +11,8 @@ const {
   simulateSpamToggles,
   verifyIngestSignature,
 } = require('../controllers/groupReactionController');
-const { computeDailyPayouts, getDailyBetEndTime, settleCairoDay } = require('../jobs/groupReactionPayoutJob');
+const { computeDailyPayouts, getDailyBetEndTime, getVisibleParticipants, settleCairoDay } = require('../jobs/groupReactionPayoutJob');
+const { deriveParticipantKey, normalizePhoneToCanonicalJID, parseMappingText } = require('../scripts/seedReactionDisplayNames');
 const ActivityFeed = require('../models/ActivityFeed');
 const Bet = require('../models/Bet');
 const GroupReactionConfig = require('../models/GroupReactionConfig');
@@ -384,4 +385,42 @@ test('settlement credits tied predictions once and a forced recompute only tops 
   assert.deepEqual(feed.mock.calls.map(call => call.arguments[0].type).sort(), [
     'bet_opened', 'bet_settled', 'reaction_crown', 'reaction_crown', 'reaction_crown', 'reaction_crown',
   ]);
+});
+
+test('visible participants default to WhatsApp pushNameHint and respect admin and linked user precedence', async t => {
+  const userId = new mongoose.Types.ObjectId();
+  const rows = [
+    { participantKey: '0000000000000001', visible: true, displayName: 'Admin Override', pushNameHint: 'WA Name', linkedUserId: userId, todayDateKey: '2026-12-09', todayReacts: 5, allTimeReacts: 10 },
+    { participantKey: '0000000000000002', visible: true, displayName: '', pushNameHint: 'WA Name', linkedUserId: userId, todayDateKey: '2026-12-09', todayReacts: 4, allTimeReacts: 9 },
+    { participantKey: '0000000000000003', visible: true, displayName: '', pushNameHint: 'Rubius', linkedUserId: null, todayDateKey: '2026-12-09', todayReacts: 3, allTimeReacts: 8 },
+    { participantKey: '0000000000000004', visible: true, displayName: '', pushNameHint: '', linkedUserId: null, todayDateKey: '2026-12-09', todayReacts: 0, allTimeReacts: 0 },
+  ];
+  t.mock.method(GroupReactionParticipant.collection, 'find', async () => ({ toArray: async () => rows }));
+  t.mock.method(User.collection, 'find', async () => ({ toArray: async () => [{ _id: userId, username: 'Feel', profileImage: null }] }));
+
+  const visible = await getVisibleParticipants('2026-12-09');
+  assert.deepEqual(visible.map(entry => entry.displayName), [
+    'Admin Override',
+    'Feel',
+    'Rubius',
+    'Member #4',
+  ]);
+});
+
+test('seedReactionDisplayNames normalizes phones and derives collector-compatible HMAC keys', () => {
+  const jid = normalizePhoneToCanonicalJID('+20 (100) 123-4567');
+  assert.equal(jid, '201001234567@s.whatsapp.net');
+  const expectedKey = crypto.createHmac('sha256', 'test-salt').update(jid).digest('hex').slice(0, 32);
+  assert.equal(deriveParticipantKey('test-salt', jid), expectedKey);
+  assert.equal(normalizePhoneToCanonicalJID('123'), '');
+
+  const parsedText = parseMappingText('# comment\n+20 100 123 4567 -> Safwat\n+49-152-2866-3060 = Feel\n');
+  assert.deepEqual(parsedText, [
+    { canonicalJID: '201001234567@s.whatsapp.net', displayName: 'Safwat' },
+    { canonicalJID: '4915228663060@s.whatsapp.net', displayName: 'Feel' },
+  ]);
+
+  const parsedJson = parseMappingText(JSON.stringify({ '+201001234567': 'Rubius' }));
+  assert.deepEqual(parsedJson, [{ canonicalJID: '201001234567@s.whatsapp.net', displayName: 'Rubius' }]);
+  assert.throws(() => parseMappingText('+201001234567 -> +201001234567'), /unsafe display name/i);
 });

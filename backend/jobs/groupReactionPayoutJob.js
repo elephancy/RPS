@@ -61,7 +61,7 @@ function computeDailyPayouts({ participants, dailyPrizes, tiePolicy }) {
       winners.push({
         rank,
         participantKey: participant.participantKey,
-        displayName: participant.displayName || participant.linkedUsername || '',
+        displayName: participant.displayName || participant.linkedUsername || participant.pushNameHint || '',
         linkedUserId: participant.linkedUserId || null,
         linkedUsername: participant.linkedUsername || '',
         reacts: participant.todayReacts,
@@ -83,7 +83,7 @@ async function getVisibleParticipants(dateKey, session = null) {
     const user = participant.linkedUserId;
     return {
       participantKey: participant.participantKey,
-      displayName: participant.displayName || user?.username || `Member #${index + 1}`,
+      displayName: participant.displayName || user?.username || participant.pushNameHint || `Member #${index + 1}`,
       linkedUserId: user?._id || null,
       linkedUsername: user?.username || '',
       profileImage: user?.profileImage || null,
