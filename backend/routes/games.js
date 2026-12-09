@@ -83,6 +83,6 @@ router.get(    '/rps/history',    authenticate, getRPSHistory);
 router.get(    '/puzzle-rush',    authenticate, getPuzzleRush);
 router.post(   '/puzzle-rush',    authenticate, playPuzzleRush);
 
-router.get(    '/leaderboard',    authenticate, getLeaderboard);
+router.get(    '/leaderboard',    getLeaderboard);
 
 module.exports = router;

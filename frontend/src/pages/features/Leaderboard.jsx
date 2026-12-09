@@ -114,9 +114,19 @@ export function useReactionBoard() {
 
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 60_000);
+    const poll = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        refresh();
+      }
+    };
+    const timer = setInterval(poll, 5_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
       request.current?.abort();
       request.current = null;
     };
@@ -228,7 +238,7 @@ function PlayerBoard({ scope, setScope, sort, setSort }) {
   );
 }
 
-function ReactionBoard() {
+function ReactionBoard({ isGuest }) {
   const { data, updatedAt, loading, error, refresh } = useReactionBoard();
   const [period, setPeriod] = useState('todayReacts');
   const standings = getReactionStandings(data, period);
@@ -240,6 +250,12 @@ function ReactionBoard() {
 
   return (
     <section aria-label="Group reaction standings" className="space-y-4">
+      {isGuest && (
+        <div className="glass-card flex flex-wrap items-center justify-between gap-3 border-cyan-200/20 bg-cyan-400/10 px-4 py-3 text-sm">
+          <span className="text-white/85">Viewing live group reaction standings. Create an account to link your profile and earn daily Cairo coin prizes.</span>
+          <Link to="/register" className="btn-primary shrink-0 px-4 py-1.5 text-xs font-bold">Join RPS</Link>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Pills label="Reaction ranking period" options={periods} value={period} onChange={setPeriod} />
         <button type="button" onClick={refresh} disabled={loading} aria-label="Reload reaction standings" title="Reload reaction standings"
@@ -345,10 +361,11 @@ function ArcadeBoards() {
   );
 }
 
-export default function Leaderboard() {
+export default function Leaderboard({ defaultTab = 'players' }) {
+  const { token } = useAuth();
   const [params, setParams] = useSearchParams();
   const [sort, setSort] = useState('balance');
-  const tab = tabs.find(([key]) => key === params.get('tab'))?.[0] ?? 'players';
+  const tab = tabs.find(([key]) => key === params.get('tab'))?.[0] ?? defaultTab;
   const scope = scopes.find(([key]) => key === params.get('scope'))?.[0] ?? 'humans';
 
   function changeParam(key, value, defaultValue) {
@@ -363,10 +380,12 @@ export default function Leaderboard() {
   return (
     <PageFrame className="pt-0! bg-[radial-gradient(circle_at_12%_0%,#123043_0%,transparent_38%)]">
       <div className="mx-auto max-w-6xl space-y-5">
-        <h1 className="text-4xl font-black tracking-tight sm:text-5xl">Leaderboards</h1>
-        <Pills label="Leaderboard boards" options={tabs} value={tab} onChange={value => changeParam('tab', value, 'players')} />
+        <h1 className="text-4xl font-black tracking-tight sm:text-5xl">
+          {tab === 'reactions' ? 'Group Reactions' : 'Leaderboards'}
+        </h1>
+        <Pills label="Leaderboard boards" options={tabs} value={tab} onChange={value => changeParam('tab', value, defaultTab)} />
         {tab === 'players' && <PlayerBoard scope={scope} setScope={value => changeParam('scope', value, 'humans')} sort={sort} setSort={setSort} />}
-        {tab === 'reactions' && <ReactionBoard />}
+        {tab === 'reactions' && <ReactionBoard isGuest={!token} />}
         {tab === 'arcade' && <ArcadeBoards />}
       </div>
     </PageFrame>

@@ -23,6 +23,7 @@ const playerLinks = [
 ];
 const staffLink = { label: 'Admin', to: '/admin', icon: Shield };
 const guestLinks = [
+  { label: 'Reactions', to: '/reactions', icon: Trophy },
   { label: 'Rules', to: '/rules', icon: BookOpen },
   { label: 'Login', to: '/login', icon: User },
 ];

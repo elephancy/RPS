@@ -11,7 +11,7 @@ import { MemberStockVaultIcon } from '../../components/SvgSymbols';
 import { homeFeatureRoutes } from '../../config/appRoutes.mjs';
 import { CairoCountdown, getReactionStandings, HotStreak, ReactionName, useReactionBoard } from '../features/Leaderboard';
 
-const reactionLink = '/leaderboard?tab=reactions';
+const reactionLink = '/reactions';
 const features = {
   '/bets': [CircleDollarSign, 'Pick a winner in Daily Group Markets.'],
   '/games': [Gamepad2, 'Play Casino, Minefield, visual puzzles, and RPS.'],

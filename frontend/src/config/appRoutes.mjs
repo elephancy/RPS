@@ -12,7 +12,8 @@ export const appRoutes = [
 
   { path: '/dashboard', label: 'Dashboard', icon: 'dashboard', entry: 'navbar' },
   { path: '/onboarding', label: 'Onboarding', icon: 'activity', entry: 'dashboard' },
-  { path: '/leaderboard', label: 'Leaderboard', icon: 'trophy', entry: 'dashboard' },
+  { path: '/leaderboard', label: 'Leaderboard', icon: 'trophy', public: true, entry: 'navbar' },
+  { path: '/reactions', label: 'Group Reactions', icon: 'trophy', public: true, entry: 'navbar' },
   { path: '/admin', label: 'Admin', icon: 'shield', entry: 'navbar', staffOnly: true },
   { path: '/profile', label: 'Profile', icon: 'user', entry: 'dashboard' },
   { path: '/achievements', label: 'Achievements', icon: 'badge', entry: 'dashboard' },
