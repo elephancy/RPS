@@ -323,3 +323,70 @@ func TestSnapshotPushRetriesChangesAndSendsHeartbeatAndNewDate(t *testing.T) {
 	check(state.lastPushAt.Add(time.Second), 1, "2026-12-05", 5)
 	check(state.lastPushAt.Add(time.Second), 1, "2026-12-05", 5)
 }
+
+func TestApplyRostersSeedsMembersSkippingOwnDeviceAndHandlesPushNameEvents(t *testing.T) {
+	privacy.SilenceSignalLogger()
+	ctx := t.Context()
+	cfg := config.Config{TargetGroupJIDs: []string{"123@g.us", "789@g.us"}, DataDir: t.TempDir(), ParticipantSalt: "test-salt"}
+	listener, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	state, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+
+	ownPN := types.NewJID("4915228663060", types.DefaultUserServer)
+	saveFixtureDevice(t, listener.cli.Store, ownPN, types.NewJID("9001", types.HiddenUserServer))
+
+	memberA := types.NewJID("201001111111", types.DefaultUserServer)
+	memberALID := types.NewJID("1111", types.HiddenUserServer)
+	memberB := types.NewJID("201002222222", types.DefaultUserServer)
+	at := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+
+	rosters := map[types.JID]rosterSnapshot{
+		types.NewJID("123", types.GroupServer): rosterFromParticipants([]types.GroupParticipant{
+			{JID: ownPN},
+			{JID: memberALID, PhoneNumber: memberA},
+		}),
+		types.NewJID("789", types.GroupServer): rosterFromParticipants([]types.GroupParticipant{
+			{JID: memberA},
+			{JID: memberB},
+		}),
+	}
+	listener.applyRosters(ctx, state, rosters, at)
+	if got := listener.changeSeq.Load(); got != 1 {
+		t.Fatalf("expected 1 change after seeding roster, got %d", got)
+	}
+	// Repeating the same roster must not bump changeSeq.
+	listener.applyRosters(ctx, state, rosters, at.Add(time.Minute))
+	if got := listener.changeSeq.Load(); got != 1 {
+		t.Fatalf("idempotent roster refresh bumped changeSeq to %d", got)
+	}
+	if err := listener.applyPushName(ctx, state, &events.PushName{
+		JID:         memberALID,
+		NewPushName: "Rubius",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := listener.changeSeq.Load(); got != 2 {
+		t.Fatalf("expected pushname event to bump changeSeq to 2, got %d", got)
+	}
+
+	snapshot, err := state.BuildSnapshot(ctx, at.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyA := privacy.ParticipantKey(cfg.ParticipantSalt, memberA.String())
+	keyB := privacy.ParticipantKey(cfg.ParticipantSalt, memberB.String())
+	got := map[string]string{}
+	for _, row := range snapshot.Participants {
+		got[row.ParticipantKey] = row.PushNameHint
+	}
+	if len(got) != 2 || got[keyA] != "Rubius" || got[keyB] != "" {
+		t.Fatalf("unexpected seeded participants: %+v", got)
+	}
+}
