@@ -110,9 +110,20 @@ data class UserStats(
     val linkedUserId: String? = null, val reacts: Int, val coinsAwarded: Double, val paid: Boolean)
 @Serializable data class ReactionPayout(val dateKey: String, val settledAt: String, val tiePolicy: String,
     val totalAwarded: Double, val winners: List<ReactionWinner>)
+@Serializable data class GroupReactionTopMessage(
+    val authorKey: String = "",
+    val displayName: String = "",
+    val linkedUsername: String = "",
+    val profileImage: String? = null,
+    val snippet: String = "",
+    val reacts: Int = 0,
+    val dateKey: String = ""
+)
 @Serializable data class ReactionLeaderboard(val dateKey: String, val timezone: String,
     val lastIngestedAt: String? = null, val nextResetAt: String, val dailyPrizes: List<Double>,
-    val tiePolicy: String, val yesterdayPayout: ReactionPayout? = null, val entries: List<ReactionEntry>)
+    val tiePolicy: String, val yesterdayPayout: ReactionPayout? = null, val entries: List<ReactionEntry>,
+    val topMessagesToday: List<GroupReactionTopMessage> = emptyList(),
+    val topMessagesAllTime: List<GroupReactionTopMessage> = emptyList())
 
 const val CRASH_CURVE_RATE = 0.065
 fun crashMultiplierAt(elapsedSeconds: Double, rate: Double = CRASH_CURVE_RATE): Double =

@@ -8,7 +8,10 @@ const GroupReactionPayout = require('../models/GroupReactionPayout');
 const marketAssets = require('../config/marketAssets');
 const { CAIRO_TIMEZONE, getCairoDateKey, getNextCairoMidnightISO } = require('../utils/cairoTime');
 const { getVisibleParticipants, isDateKey, rankParticipants, settleCairoDay } = require('../jobs/groupReactionPayoutJob');
+const { getCachedLeaderboard, invalidateLeaderboard } = require('../utils/groupReactionLeaderboardCache');
 
+const participantKeyPattern = /^(?:[a-f\d]{16}|[a-f\d]{32}|[a-f\d]{64})$/;
+const topMessageFields = ['topMessagesToday', 'topMessagesAllTime'];
 const memberSlugs = marketAssets.filter(asset => asset.category === 'rps-member').map(asset => asset.linkedTo);
 const demoParticipants = [
   ['safwat', 'Safwat', 86, 1542],
@@ -35,9 +38,19 @@ function validIngestPayload(body) {
   if (!body || !isDateKey(body.dateKey) || typeof body.generatedAt !== 'string'
     || !Number.isFinite(Date.parse(body.generatedAt)) || Date.parse(body.generatedAt) > Date.now() + 300000
     || !Array.isArray(body.participants)) return false;
+  for (const field of topMessageFields) {
+    const messages = body[field];
+    if (messages === undefined) continue;
+    if (!Array.isArray(messages) || messages.length > 10 || !messages.every(message => (
+      message && typeof message.authorKey === 'string' && participantKeyPattern.test(message.authorKey)
+      && typeof message.snippet === 'string' && message.snippet.length >= 1 && message.snippet.length <= 48
+      && Number.isSafeInteger(message.reacts) && message.reacts >= 1
+      && (message.dateKey === undefined || message.dateKey === '' || isDateKey(message.dateKey))
+    ))) return false;
+  }
   const keys = new Set();
   for (const p of body.participants) {
-    if (!p || typeof p.participantKey !== 'string' || !/^(?:[a-f\d]{16}|[a-f\d]{32}|[a-f\d]{64})$/.test(p.participantKey)
+    if (!p || typeof p.participantKey !== 'string' || !participantKeyPattern.test(p.participantKey)
       || (p.pushNameHint !== undefined && typeof p.pushNameHint !== 'string')
       || !Number.isSafeInteger(p.todayReacts) || p.todayReacts < 0
       || !Number.isSafeInteger(p.allTimeReacts) || p.allTimeReacts < p.todayReacts
@@ -45,6 +58,13 @@ function validIngestPayload(body) {
     keys.add(p.participantKey);
   }
   return true;
+}
+
+function safeSnippet(value) {
+  return value
+    .replace(/[\p{L}\p{N}_.:+-]+@(?:s\.whatsapp\.net|lid|c\.us|g\.us|broadcast|newsletter)\b/giu, '')
+    .replace(/\+?\(?\p{Nd}(?:[\s()+.-]*\p{Nd}){6,}\)?/gu, '')
+    .trim().slice(0, 48);
 }
 
 function safeName(value) {
@@ -64,7 +84,7 @@ async function withIngestTransaction(work) {
   }
 }
 
-async function updateSnapshots({ dateKey, generatedAt, participants }, session, demoSlugs = new Map()) {
+async function updateSnapshots({ dateKey, generatedAt, participants, topMessagesToday, topMessagesAllTime }, session, demoSlugs = new Map()) {
   const snapshotAt = new Date(generatedAt);
   const receivedAt = new Date();
   const existing = await GroupReactionParticipant.find({ participantKey: { $in: participants.map(p => p.participantKey) } })
@@ -93,11 +113,24 @@ async function updateSnapshots({ dateKey, generatedAt, participants }, session, 
     operations.push({ updateOne: { filter: { participantKey }, update, upsert: true } });
   }
   if (operations.length) await GroupReactionParticipant.bulkWrite(operations, { session });
-  await GroupReactionConfig.updateOne(
-    { key: 'default' },
-    { $max: { lastIngestedAt: receivedAt, lastIngestDateKey: dateKey } },
-    { upsert: true, session },
-  );
+  const configFilter = { key: 'default' };
+  const update = { $max: { lastIngestedAt: receivedAt, lastIngestDateKey: dateKey, latestSnapshotAt: snapshotAt } };
+  if (topMessagesToday !== undefined || topMessagesAllTime !== undefined) {
+    const current = await GroupReactionConfig.findOne(configFilter).select('lastIngestDateKey +latestSnapshotAt').session(session);
+    if ((!current?.lastIngestDateKey || current.lastIngestDateKey <= dateKey)
+      && (!current?.latestSnapshotAt || current.latestSnapshotAt < snapshotAt)) {
+      const sanitize = messages => messages.map(({ authorKey, snippet, reacts, dateKey = '' }) => ({
+        authorKey, snippet: safeSnippet(snippet), reacts, dateKey,
+      })).filter(message => message.snippet);
+      update.$set = {};
+      if (topMessagesToday !== undefined) {
+        update.$set.topMessagesToday = sanitize(topMessagesToday);
+        update.$set.topMessagesTodayDateKey = dateKey;
+      }
+      if (topMessagesAllTime !== undefined) update.$set.topMessagesAllTime = sanitize(topMessagesAllTime);
+    }
+  }
+  await GroupReactionConfig.updateOne(configFilter, update, { upsert: true, session });
   return { dateKey, participantsIngested: operations.length };
 }
 
@@ -120,12 +153,12 @@ async function ingest(req, res) {
     }
   }
   if (!validIngestPayload(body)) return res.status(400).json({ message: 'Invalid reaction snapshot' });
-  res.json(await withIngestTransaction(session => updateSnapshots(body, session)));
+  const result = await withIngestTransaction(session => updateSnapshots(body, session));
+  invalidateLeaderboard();
+  res.json(result);
 }
 
-async function leaderboard(_req, res) {
-  const now = new Date();
-  const dateKey = getCairoDateKey(now);
+async function buildLeaderboard(now, dateKey) {
   const [config, payout, participants] = await Promise.all([
     GroupReactionConfig.getDefault(),
     GroupReactionPayout.findOne().select('dateKey settledAt tiePolicy totalAwarded winners').sort({ dateKey: -1 }).lean(),
@@ -142,7 +175,32 @@ async function leaderboard(_req, res) {
     ...payout,
     winners: payout.winners.filter(winner => allTimeRanks.has(winner.participantKey)),
   };
-  res.json({
+  // The snapshot date tracks when reactions happened. A message can have been sent on an earlier day.
+  const todayMessages = config.topMessagesTodayDateKey === dateKey ? config.topMessagesToday || [] : [];
+  const allTimeMessages = config.topMessagesAllTime || [];
+  const visibleByKey = new Map(participants.map(participant => [participant.participantKey, participant]));
+  const unmappedKeys = [...new Set([...todayMessages, ...allTimeMessages]
+    .map(({ authorKey }) => authorKey).filter(key => !visibleByKey.has(key)))];
+  const hidden = unmappedKeys.length ? await GroupReactionParticipant.find({
+    participantKey: { $in: unmappedKeys }, visible: false,
+  }).select('participantKey').lean() : [];
+  const hiddenKeys = new Set(hidden.map(({ participantKey }) => participantKey));
+  const fallbackNames = new Map(unmappedKeys.filter(key => !hiddenKeys.has(key))
+    .map((key, index) => [key, `Member #${participants.length + index + 1}`]));
+  const resolveMessages = messages => messages.filter(({ authorKey }) => !hiddenKeys.has(authorKey))
+    .map(({ authorKey, snippet, reacts, dateKey }) => {
+      const member = visibleByKey.get(authorKey);
+      return {
+        authorKey,
+        displayName: member?.displayName || fallbackNames.get(authorKey),
+        linkedUsername: member?.linkedUsername || '',
+        profileImage: member?.profileImage || null,
+        snippet,
+        reacts,
+        dateKey,
+      };
+    });
+  return {
     dateKey,
     timezone: CAIRO_TIMEZONE,
     lastIngestedAt: config.lastIngestedAt,
@@ -151,7 +209,14 @@ async function leaderboard(_req, res) {
     tiePolicy: config.tiePolicy,
     yesterdayPayout,
     entries,
-  });
+    topMessagesToday: resolveMessages(todayMessages),
+    topMessagesAllTime: resolveMessages(allTimeMessages),
+  };
+}
+
+async function leaderboard(_req, res) {
+  res.set('Cache-Control', 'no-store');
+  res.json(await getCachedLeaderboard(buildLeaderboard));
 }
 
 async function adminState(_req, res) {
@@ -193,7 +258,28 @@ async function updateParticipant(req, res) {
   });
   if (result.invalidUser) return res.status(400).json({ message: 'Linked user does not exist' });
   if (!result.participant) return res.status(404).json({ message: 'Participant not found' });
+  invalidateLeaderboard();
   res.json({ participant: result.participant });
+}
+
+async function deleteParticipant(req, res) {
+  const { participantKey } = req.params;
+  const deleted = await mongoose.connection.transaction(async session => {
+    const participant = await GroupReactionParticipant.findOneAndDelete({ participantKey }, { session });
+    if (!participant) return false;
+    await GroupReactionConfig.updateOne({ key: 'default' }, {
+      $pull: { topMessagesToday: { authorKey: participantKey }, topMessagesAllTime: { authorKey: participantKey } },
+    }, { session });
+    await Log.create([{
+      admin: req.user._id,
+      action: 'Delete group reaction participant',
+      details: participantKey,
+    }], { session });
+    return true;
+  });
+  if (!deleted) return res.status(404).json({ message: 'Participant not found' });
+  invalidateLeaderboard();
+  res.json({ deleted: true, participantKey });
 }
 
 async function updateConfig(req, res) {
@@ -211,6 +297,7 @@ async function updateConfig(req, res) {
   const config = await withIngestTransaction(session => GroupReactionConfig.findOneAndUpdate(
     { key: 'default' }, { $set: changes }, { returnDocument: 'after', upsert: true, runValidators: true, session },
   ));
+  invalidateLeaderboard();
   res.json({ config });
 }
 
@@ -269,13 +356,16 @@ async function simulateBurst(dateKey) {
 async function simulate(req, res) {
   const { mode, dateKey = getCairoDateKey(), force } = req.body || {};
   if (!isDateKey(dateKey)) return res.status(400).json({ message: 'Invalid Cairo date key' });
+  let result;
   switch (mode) {
-    case 'seed-demo': return res.json(await seedDemo(dateKey));
-    case 'burst': return res.json(await simulateBurst(dateKey));
-    case 'spam-toggle-check': return res.json(simulateSpamToggles());
-    case 'settle-day': return res.json(await settleCairoDay(dateKey, { force: Boolean(force) }));
+    case 'seed-demo': result = await seedDemo(dateKey); break;
+    case 'burst': result = await simulateBurst(dateKey); break;
+    case 'spam-toggle-check': result = simulateSpamToggles(); break;
+    case 'settle-day': result = await settleCairoDay(dateKey, { force: Boolean(force) }); break;
     default: return res.status(400).json({ message: 'Invalid simulation mode' });
   }
+  invalidateLeaderboard();
+  res.json(result);
 }
 
 module.exports = {
@@ -283,6 +373,7 @@ module.exports = {
   leaderboard,
   adminState,
   updateParticipant,
+  deleteParticipant,
   updateConfig,
   simulate,
   verifyIngestSignature,

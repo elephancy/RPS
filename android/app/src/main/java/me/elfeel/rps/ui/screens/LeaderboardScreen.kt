@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -40,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -49,6 +51,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import me.elfeel.rps.data.GameLeaderboard
 import me.elfeel.rps.data.GameLeaderboardEntry
+import me.elfeel.rps.data.GroupReactionTopMessage
 import me.elfeel.rps.data.LeaderboardEntry
 import me.elfeel.rps.data.ReactionEntry
 import me.elfeel.rps.data.ReactionLeaderboard
@@ -127,36 +130,32 @@ private fun ReactionBoard(
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var board by remember(server) { mutableStateOf<ReactionLeaderboard?>(null) }
-    var pending by remember { mutableStateOf(true) }
     var failure by remember(server) { mutableStateOf<String?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
     var lastAnimatedPeriod by remember(server) { mutableStateOf<ReactionPeriod?>(null) }
     LaunchedEffect(repository, server, lifecycle, refresh) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            try {
-                while (isActive) {
-                    pending = true
-                    screenRequest { repository.read { getReactionLeaderboard() } }
-                        .onSuccess {
-                            board = it
-                            failure = null
-                        }
-                        .onFailure { failure = it.screenMessage("Couldn’t load group reactions.") }
-                    pending = false
-                    delay(60_000)
-                }
-            } finally {
-                pending = false
+            while (isActive) {
+                screenRequest { repository.read { getReactionLeaderboard() } }
+                    .onSuccess {
+                        board = it
+                        failure = null
+                    }
+                    .onFailure {
+                        if (board == null) failure = it.screenMessage("Couldn’t load group reactions.")
+                    }
+                delay(1_000L)
             }
         }
     }
 
     val result = board
-    PullToRefreshBox(isRefreshing = pending, onRefresh = { if (!pending) refresh++ },
+    val loading = result == null && failure == null
+    PullToRefreshBox(isRefreshing = false, onRefresh = { if (!loading) refresh++ },
         modifier = Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = boardPadding, verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item {
-                BoardHeader("Group Reactions", pending) { refresh++ }
+                BoardHeader("Group Reactions", loading) { refresh++ }
                 if (result != null) CairoResetCountdown(result.nextResetAt)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ReactionPeriod.entries.forEach {
@@ -165,7 +164,7 @@ private fun ReactionBoard(
                 }
                 failure?.let { ScreenError(it) }
             }
-            if (result == null && pending && failure == null) item { BoardLoading() }
+            if (loading) item { BoardLoading() }
             if (result != null) {
                 item { CrownResults(result) }
                 val ranked = result.entries.sortedBy(period::rank)
@@ -175,12 +174,33 @@ private fun ReactionBoard(
                     val animate = remember(period) { lastAnimatedPeriod != period }
                     ReactionPodium(podium, period, animate) { lastAnimatedPeriod = period }
                 }
+                val topMessages = when (period) {
+                    ReactionPeriod.Today -> result.topMessagesToday
+                    ReactionPeriod.AllTime -> result.topMessagesAllTime
+                }
+                if (topMessages.isNotEmpty()) {
+                    item { Text("Top Reacted Messages", style = MaterialTheme.typography.titleLarge) }
+                    items(topMessages) { TopReactedMessageRow(it) }
+                }
                 item { Text("Rankings", style = MaterialTheme.typography.titleLarge) }
                 if (ranked.isEmpty()) item { Text("No participants yet.") }
                 itemsIndexed(ranked, key = { _, entry -> entry.participantKey }) { _, entry ->
                     RankedRow(period.rank(entry), entry.displayName, "${screenNumber(period.count(entry))} reacts")
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TopReactedMessageRow(message: GroupReactionTopMessage) {
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surface) {
+        Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            val author = message.displayName.ifBlank { message.linkedUsername }.ifBlank { "Unknown author" }
+            Text("$author: ${message.snippet}", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            NeonLabel("${screenNumber(message.reacts)} reacts", NeonCyan)
         }
     }
 }

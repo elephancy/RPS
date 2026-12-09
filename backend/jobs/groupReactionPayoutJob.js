@@ -10,6 +10,7 @@ const recordActivity = require('../utils/recordActivity');
 const resolveParlays = require('../utils/resolveParlays');
 const rewardMultiplier = require('../utils/rewardMultiplier');
 const { consumeOneShot } = require('../utils/applyEffects');
+const { invalidateLeaderboard } = require('../utils/groupReactionLeaderboardCache');
 const {
   CAIRO_TIMEZONE,
   getCairoDateKey,
@@ -300,6 +301,7 @@ async function settleCairoDay(dateKey = getPreviousCairoDateKey(), { force = fal
     };
   });
 
+  invalidateLeaderboard();
   const { payout, settledBet, openedBet, betCreated, awards = [], momentum = [] } = result;
   for (const award of awards) {
     await recordActivity({ ...award, type: 'reaction_crown', title: 'Group reaction prize', detail: dateKey });

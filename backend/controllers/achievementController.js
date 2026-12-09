@@ -1,4 +1,6 @@
+const mongoose = require('mongoose');
 const Achievement = require("../models/Achievement");
+const Log = require('../models/Log');
 const { claimAchievement } = require('../utils/checkAndAwardAchievements');
 
 exports.getAllAchievements = async (req, res) => {
@@ -30,4 +32,24 @@ exports.createAchievement = async (req, res) => {
     console.warn("Error creating achievement:", error);
     res.status(500).json({ message: "Server error" });
   }
+};
+
+exports.deleteAchievement = async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id)) return res.status(400).json({ message: 'Invalid achievement ID' });
+  const achievement = await mongoose.connection.transaction(async session => {
+    const deleted = await Achievement.findByIdAndDelete(id, { session });
+    if (deleted) {
+      await Log.create([{
+        admin: req.user._id,
+        action: 'delete',
+        targetType: 'Achievement',
+        targetId: deleted._id,
+        details: `Deleted achievement ${deleted.title}`,
+      }], { session });
+    }
+    return deleted;
+  });
+  if (!achievement) return res.status(404).json({ message: 'Achievement not found' });
+  return res.json({ deleted: true });
 };

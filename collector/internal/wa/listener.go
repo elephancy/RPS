@@ -5,14 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -29,23 +33,26 @@ var groupJIDPattern = regexp.MustCompile(`^[0-9]+(?:-[0-9]+)?@g\.us$`)
 type Listener struct {
 	cli       *whatsmeow.Client
 	container *sqlstore.Container
-	target    types.JID
+	targets   map[types.JID]struct{}
 	salt      string
+	changeSeq atomic.Uint64
 	rosterMu  sync.RWMutex
 	rosterPNs map[types.JID]types.JID
 }
 
 func Open(ctx context.Context, cfg config.Config) (*Listener, error) {
-	var target types.JID
-	if cfg.TargetGroupJID != "" {
-		if !groupJIDPattern.MatchString(cfg.TargetGroupJID) {
-			return nil, errors.New("WA_TARGET_GROUP_JID must be a group JID ending in @g.us")
+	targets := make(map[types.JID]struct{}, len(cfg.TargetGroupJIDs))
+	secretTargets := make(map[string]struct{}, len(cfg.TargetGroupJIDs))
+	for _, group := range cfg.TargetGroupJIDs {
+		if !groupJIDPattern.MatchString(group) {
+			return nil, errors.New("WA_TARGET_GROUP_JIDS and WA_TARGET_GROUP_JID must contain group JIDs ending in @g.us")
 		}
-		var err error
-		target, err = types.ParseJID(cfg.TargetGroupJID)
+		target, err := types.ParseJID(group)
 		if err != nil {
-			return nil, errors.New("could not parse WA_TARGET_GROUP_JID")
+			return nil, errors.New("could not parse a configured group JID")
 		}
+		targets[target] = struct{}{}
+		secretTargets[target.String()] = struct{}{}
 	}
 
 	db, err := store.OpenSQLite(filepath.Join(cfg.DataDir, "whatsapp-session.sqlite"))
@@ -64,7 +71,7 @@ func Open(ctx context.Context, cfg config.Config) (*Listener, error) {
 	}
 	scoped := &scopedDeviceContainer{
 		DeviceContainer: container,
-		groupJID:        cfg.TargetGroupJID,
+		groupJIDs:       secretTargets,
 		lids:            newMemoryLIDs(),
 	}
 	scoped.harden(deviceStore)
@@ -81,7 +88,7 @@ func Open(ctx context.Context, cfg config.Config) (*Listener, error) {
 		container.Close()
 		return nil, errors.New("WA_PROXY_URL is invalid or unsupported")
 	}
-	return &Listener{cli: cli, container: container, target: target, salt: cfg.ParticipantSalt}, nil
+	return &Listener{cli: cli, container: container, targets: targets, salt: cfg.ParticipantSalt}, nil
 }
 
 func (l *Listener) Close() error {
@@ -91,8 +98,8 @@ func (l *Listener) Close() error {
 
 type scopedDeviceContainer struct {
 	waStore.DeviceContainer
-	groupJID string
-	lids     *memoryLIDs
+	groupJIDs map[string]struct{}
+	lids      *memoryLIDs
 }
 
 func (c *scopedDeviceContainer) harden(deviceStore *waStore.Device) {
@@ -106,7 +113,7 @@ func (c *scopedDeviceContainer) harden(deviceStore *waStore.Device) {
 	if secrets == nil {
 		secrets = &waStore.NoopStore{}
 	}
-	deviceStore.MsgSecrets = &privacy.ScopedMsgSecretStore{Store: secrets, LIDs: c.lids, TargetGroupJID: c.groupJID}
+	deviceStore.MsgSecrets = &privacy.ScopedMsgSecretStore{Store: secrets, LIDs: c.lids, TargetGroupJIDs: c.groupJIDs}
 }
 
 func (c *scopedDeviceContainer) PutDevice(ctx context.Context, device *waStore.Device) error {
@@ -217,8 +224,18 @@ func (l *Listener) ListGroups(ctx context.Context, phone string, terminal io.Wri
 }
 
 func (l *Listener) Run(ctx context.Context, phone string, terminal io.Writer, state *store.ReactionsStore, interval time.Duration, push func(context.Context) error) error {
+	cairo, err := time.LoadLocation("Africa/Cairo")
+	if err != nil {
+		return err
+	}
 	failed := make(chan error, 1)
 	refresh := make(chan struct{}, 1)
+	requestRefresh := func() {
+		select {
+		case refresh <- struct{}{}:
+		default:
+		}
+	}
 	notify := func(err error) {
 		select {
 		case failed <- err:
@@ -234,21 +251,36 @@ func (l *Listener) Run(ctx context.Context, phone string, terminal io.Writer, st
 		case events.PermanentDisconnect:
 			notify(errors.New("WhatsApp disconnected permanently"))
 		case *events.Connected:
-			select {
-			case refresh <- struct{}{}:
-			default:
-			}
+			requestRefresh()
 		}
 	})
 	defer l.cli.RemoveEventHandler(handler)
 	if err := l.connect(ctx, phone, terminal); err != nil {
 		return err
 	}
-	fmt.Fprintln(terminal, "Collecting reactions from the configured group.")
+	fmt.Fprintln(terminal, "Collecting reactions from the configured groups.")
+	requestRefresh()
+	rosterCtx, cancelRoster := context.WithCancel(ctx)
+	rosterDone := make(chan struct{})
+	go func() {
+		defer close(rosterDone)
+		l.runRosterRefresh(rosterCtx, refresh)
+	}()
+	defer func() {
+		cancelRoster()
+		<-rosterDone
+	}()
+
 	ticks := time.NewTicker(interval)
 	defer ticks.Stop()
-	rosterTicks := time.NewTicker(5 * time.Minute)
-	defer rosterTicks.Stop()
+	var pushState snapshotPushState
+	pushIfDue := func() {
+		now := time.Now()
+		if err := pushState.pushIfDue(ctx, now, l.changeSeq.Load(), now.In(cairo).Format(time.DateOnly), push); err != nil && ctx.Err() == nil {
+			fmt.Fprintln(terminal, err)
+		}
+	}
+	pushIfDue()
 
 	for {
 		select {
@@ -256,29 +288,69 @@ func (l *Listener) Run(ctx context.Context, phone string, terminal io.Writer, st
 			return ctx.Err()
 		case err := <-failed:
 			return err
-		case <-refresh:
-			l.refreshRoster(ctx)
-		case <-rosterTicks.C:
-			if l.cli.IsConnected() {
-				l.refreshRoster(ctx)
-			}
 		case <-ticks.C:
-			if err := push(ctx); err != nil && ctx.Err() == nil {
-				fmt.Fprintln(terminal, err)
-			}
+			pushIfDue()
 		}
 	}
 }
 
-func (l *Listener) refreshRoster(ctx context.Context) {
-	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	info, err := l.cli.GetGroupInfo(queryCtx, l.target)
-	if err != nil {
-		return
+type snapshotPushState struct {
+	lastPushedSeq uint64
+	lastPushAt    time.Time
+	lastDateKey   string
+}
+
+func (s *snapshotPushState) pushIfDue(ctx context.Context, now time.Time, seq uint64, dateKey string, push func(context.Context) error) error {
+	if seq == s.lastPushedSeq && now.Sub(s.lastPushAt) < 60*time.Second && dateKey == s.lastDateKey {
+		return nil
 	}
-	pns := make(map[types.JID]types.JID, len(info.Participants))
-	for _, member := range info.Participants {
+	if err := push(ctx); err != nil {
+		return err
+	}
+	// A change during the push remains pending on the next tick.
+	s.lastPushedSeq, s.lastPushAt, s.lastDateKey = seq, time.Now(), dateKey
+	return nil
+}
+
+func (l *Listener) runRosterRefresh(ctx context.Context, refresh <-chan struct{}) {
+	rosterTicks := time.NewTicker(30 * time.Minute)
+	defer rosterTicks.Stop()
+	rosters := make(map[types.JID]map[types.JID]types.JID, len(l.targets))
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-refresh:
+		case <-rosterTicks.C:
+			if !l.cli.IsConnected() {
+				continue
+			}
+		}
+		l.refreshRoster(ctx, rosters)
+	}
+}
+
+func (l *Listener) refreshRoster(ctx context.Context, rosters map[types.JID]map[types.JID]types.JID) {
+	for target := range l.targets {
+		queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		info, err := l.cli.GetGroupInfo(queryCtx, target)
+		cancel()
+		if err == nil {
+			rosters[target] = rosterMappings(info.Participants)
+		}
+	}
+	pns := make(map[types.JID]types.JID)
+	for _, roster := range rosters {
+		maps.Copy(pns, roster)
+	}
+	l.rosterMu.Lock()
+	l.rosterPNs = pns
+	l.rosterMu.Unlock()
+}
+
+func rosterMappings(participants []types.GroupParticipant) map[types.JID]types.JID {
+	pns := make(map[types.JID]types.JID, len(participants))
+	for _, member := range participants {
 		lid, pn := member.LID, member.PhoneNumber
 		switch member.JID.Server {
 		case types.HiddenUserServer:
@@ -294,9 +366,7 @@ func (l *Listener) refreshRoster(ctx context.Context) {
 			pns[lid.ToNonAD()] = pn.ToNonAD()
 		}
 	}
-	l.rosterMu.Lock()
-	l.rosterPNs = pns
-	l.rosterMu.Unlock()
+	return pns
 }
 
 func (l *Listener) canonicalSender(ctx context.Context, sender, alt types.JID) types.JID {
@@ -324,7 +394,7 @@ func (l *Listener) canonicalSender(ctx context.Context, sender, alt types.JID) t
 }
 
 func (l *Listener) applyMessage(ctx context.Context, state *store.ReactionsStore, event *events.Message) error {
-	if event.Info.Chat != l.target {
+	if _, target := l.targets[event.Info.Chat]; !target {
 		return nil
 	}
 	if event.Message == nil || event.Info.ID == "" || event.Info.Timestamp.IsZero() {
@@ -338,26 +408,65 @@ func (l *Listener) applyMessage(ctx context.Context, state *store.ReactionsStore
 		Key:  privacy.ParticipantKey(l.salt, sender.String()),
 		Hint: event.Info.PushName,
 	}
-	reaction := event.Message.GetReactionMessage()
-	key := reaction.GetKey()
-	if encrypted := event.Message.GetEncReactionMessage(); reaction == nil && encrypted != nil {
-		key = encrypted.GetTargetMessageKey()
-		var err error
-		reaction, err = l.cli.DecryptReaction(ctx, event)
-		if err != nil || reaction == nil {
+	chatJID := event.Info.Chat.String()
+	reaction, encrypted := event.Message.GetReactionMessage(), event.Message.GetEncReactionMessage()
+	var changed bool
+	var err error
+	if reaction != nil || encrypted != nil {
+		key := reaction.GetKey()
+		if reaction == nil {
+			key = encrypted.GetTargetMessageKey()
+		}
+		if key.GetID() == "" || (key.GetRemoteJID() != "" && key.GetRemoteJID() != chatJID) {
 			return nil
 		}
-	}
-	if reaction != nil {
-		if key.GetID() == "" || (key.GetRemoteJID() != "" && key.GetRemoteJID() != l.target.String()) {
+		if reaction == nil {
+			reaction, err = l.cli.DecryptReaction(ctx, event)
+			if err != nil || reaction == nil {
+				return nil
+			}
+		}
+		changed, err = state.ApplyReaction(ctx, chatJID, key.GetID(), participant, reaction.GetText(), event.Info.Timestamp)
+	} else {
+		if event.Message.GetProtocolMessage() != nil || event.Message.GetPollUpdateMessage() != nil {
 			return nil
 		}
-		return state.ApplyReaction(ctx, key.GetID(), participant, reaction.GetText(), event.Info.Timestamp)
+		changed, err = state.RecordMessage(ctx, chatJID, event.Info.ID, participant, event.Info.Timestamp, messageSnippet(event.Message))
 	}
-	if event.Message.GetProtocolMessage() != nil || event.Message.GetPollUpdateMessage() != nil {
-		return nil
+	if err == nil && changed {
+		l.changeSeq.Add(1)
 	}
-	return state.RecordMessage(ctx, event.Info.ID, participant, event.Info.Timestamp)
+	return err
+}
+
+func messageSnippet(message *waE2E.Message) string {
+	for _, text := range []string{
+		message.GetConversation(),
+		message.GetExtendedTextMessage().GetText(),
+		message.GetImageMessage().GetCaption(),
+		message.GetVideoMessage().GetCaption(),
+		message.GetDocumentMessage().GetCaption(),
+	} {
+		if strings.TrimSpace(text) != "" {
+			return privacy.MessageTeaser(text)
+		}
+	}
+	switch {
+	case message.GetImageMessage() != nil:
+		return "[photo]"
+	case message.GetVideoMessage() != nil:
+		return "[video]"
+	case message.GetStickerMessage() != nil:
+		return "[sticker]"
+	case message.GetAudioMessage().GetPTT():
+		return "[voice]"
+	case message.GetAudioMessage() != nil:
+		return "[audio]"
+	case message.GetDocumentMessage() != nil:
+		return "[file]"
+	default:
+		return ""
+	}
 }
 
 // Keep the library's account-wide LID cache in RAM. The session database retains

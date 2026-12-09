@@ -14,6 +14,7 @@ router.get('/leaderboard', controller.leaderboard);
 router.use('/admin', authenticate, authorize('admin', 'game-master'), express.json());
 router.get('/admin/state', controller.adminState);
 router.patch('/admin/participants/:participantKey', controller.updateParticipant);
+router.delete('/admin/participants/:participantKey', controller.deleteParticipant);
 router.put('/admin/config', controller.updateConfig);
 router.post('/admin/simulate', controller.simulate);
 

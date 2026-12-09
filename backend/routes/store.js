@@ -3,6 +3,8 @@ const router = express.Router();
 const {
   getStoreItems,
   createStoreItem,
+  updateStoreItem,
+  deleteStoreItem,
   purchaseItem,
   getUserStoreInfo,
   consumeItem,
@@ -15,6 +17,8 @@ router.get('/', getStoreItems);
 router.get('/items', getStoreItems);
 router.get('/user', authenticate, getUserStoreInfo);
 router.post('/create', authenticate, authorize('admin', 'game-master'), createStoreItem);
+router.patch('/:id', authenticate, authorize('admin', 'game-master'), updateStoreItem);
+router.delete('/:id', authenticate, authorize('admin', 'game-master'), deleteStoreItem);
 router.post('/purchase', authenticate, purchaseItem);
 router.post('/consume/:itemId', authenticate, consumeItem);
 router.post(

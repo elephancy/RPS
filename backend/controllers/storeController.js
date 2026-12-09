@@ -18,14 +18,14 @@ async function restockExpiredItems() {
       { lastRestockedAt: { $lte: cutoff } },
       { maxStock: { $exists: false } }
     ]
-  });
+  }).lean();
 
   await Promise.all(items.map(item => {
-    const maxStock = item.maxStock || Math.max(item.stock || 0, 1);
-    item.maxStock = maxStock;
-    item.stock = maxStock;
-    item.lastRestockedAt = new Date();
-    return item.save();
+    const maxStock = item.maxStock ?? Math.max(item.stock || 0, 1);
+    return StoreItem.updateOne(
+      { _id: item._id, lastRestockedAt: item.lastRestockedAt ?? null, stock: item.stock ?? null },
+      { $set: { maxStock, stock: maxStock, lastRestockedAt: new Date() } },
+    );
   }));
 }
 
@@ -93,6 +93,64 @@ exports.createStoreItem = async (req, res) => {
     console.error("Error creating item:", err);
     res.status(500).json({ message: "Server error creating item" });
   }
+};
+
+exports.updateStoreItem = async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id)) return res.status(400).json({ message: 'Invalid store item ID' });
+  const { name, price, stock, effect, effectValue } = req.body || {};
+  const changes = Object.fromEntries(Object.entries({ name, price, stock, effect, effectValue })
+    .filter(([, value]) => value !== undefined));
+  if (!Object.keys(changes).length
+    || [name, effect].some(value => value !== undefined && (typeof value !== 'string' || !value.trim()))
+    || (price !== undefined && (!Number.isFinite(price) || price < 0))
+    || (stock !== undefined && (!Number.isSafeInteger(stock) || stock < 0))
+    || (effectValue !== undefined && !Number.isFinite(effectValue))) {
+    return res.status(400).json({ message: 'Invalid store item settings' });
+  }
+
+  try {
+    const item = await mongoose.connection.transaction(async session => {
+      const existing = await StoreItem.findById(id).session(session);
+      if (!existing) return null;
+      existing.set(changes);
+      if (stock !== undefined) existing.set({ maxStock: stock, lastRestockedAt: new Date() });
+      await existing.save({ session });
+      await Log.create([{
+        admin: req.user._id,
+        action: 'update',
+        targetType: 'StoreItem',
+        targetId: existing._id,
+        details: `Updated store item ${existing.name}: ${Object.keys(changes).join(', ')}`,
+      }], { session });
+      return existing;
+    });
+    if (!item) return res.status(404).json({ message: 'Store item not found' });
+    return res.json(item);
+  } catch (error) {
+    if (error.name === 'ValidationError') return res.status(400).json({ message: error.message });
+    throw error;
+  }
+};
+
+exports.deleteStoreItem = async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isObjectIdOrHexString(id)) return res.status(400).json({ message: 'Invalid store item ID' });
+  const item = await mongoose.connection.transaction(async session => {
+    const deleted = await StoreItem.findByIdAndDelete(id, { session });
+    if (deleted) {
+      await Log.create([{
+        admin: req.user._id,
+        action: 'delete',
+        targetType: 'StoreItem',
+        targetId: deleted._id,
+        details: `Deleted store item ${deleted.name}`,
+      }], { session });
+    }
+    return deleted;
+  });
+  if (!item) return res.status(404).json({ message: 'Store item not found' });
+  return res.json({ deleted: true });
 };
 
 exports.getStoreItems = async (req, res) => {

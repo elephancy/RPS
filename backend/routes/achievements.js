@@ -7,11 +7,13 @@ const {
   createAchievement,
   getAllAchievements,
   completeAchievement,
+  deleteAchievement,
 } = require('../controllers/achievementController');
 
 router.get('/', authenticate, getAllAchievements);
 router.post('/complete', authenticate, completeAchievement);
 router.post('/create', authenticate, authorize('admin', 'game-master'), createAchievement);
+router.delete('/:id', authenticate, authorize('admin', 'game-master'), deleteAchievement);
 router.post(
   '/upload',
   authenticate,

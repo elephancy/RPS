@@ -5,7 +5,9 @@ const express = require('express');
 const mongoose = require('mongoose');
 const {
   applySimulatedReaction,
+  deleteParticipant,
   ingest,
+  leaderboard,
   simulateSpamToggles,
   verifyIngestSignature,
 } = require('../controllers/groupReactionController');
@@ -15,6 +17,7 @@ const Bet = require('../models/Bet');
 const GroupReactionConfig = require('../models/GroupReactionConfig');
 const GroupReactionParticipant = require('../models/GroupReactionParticipant');
 const GroupReactionPayout = require('../models/GroupReactionPayout');
+const Log = require('../models/Log');
 const User = require('../models/User');
 const router = require('../routes/groupReactions');
 const { getCairoDateKey, getNextCairoDateKey } = require('../utils/cairoTime');
@@ -87,6 +90,7 @@ test('ingest verifies raw JSON before validating fields and staff routes require
   assert.equal((await request(JSON.stringify(JSON.parse(rawBody)))).status, 401);
   assert.equal((await request('{invalid')).status, 401);
   assert.equal((await fetch(`${base}/admin/state`)).status, 401);
+  assert.equal((await fetch(`${base}/admin/participants/demo`, { method: 'DELETE' })).status, 401);
 });
 
 const dailyPrizes = [2500, 1000, 500];
@@ -199,6 +203,120 @@ test('a late signed snapshot only updates its historical total and preserves map
   assert.equal(initial.pushNameHint, undefined);
 });
 
+test('top messages stay fresh across ingest, participant deletion and the Cairo date boundary', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-04T21:59:50Z') });
+  const dateKey = getCairoDateKey();
+  const visible = 'a'.repeat(16);
+  const hidden = 'b'.repeat(16);
+  const unknown = 'c'.repeat(16);
+  const userId = new mongoose.Types.ObjectId();
+  const members = [
+    { participantKey: visible, visible: true, linkedUserId: userId, allTimeReacts: 10 },
+    { participantKey: hidden, visible: false, allTimeReacts: 22 },
+  ];
+  const config = new GroupReactionConfig().toObject();
+  t.mock.method(GroupReactionParticipant, 'init', async () => {});
+  t.mock.method(GroupReactionConfig, 'init', async () => {});
+  t.mock.method(mongoose.connection, 'transaction', work => work(null));
+  t.mock.method(GroupReactionParticipant.collection, 'find', async filter => ({
+    toArray: async () => members.filter(member => (filter.visible === undefined || member.visible === filter.visible)
+      && (!filter.participantKey || filter.participantKey.$in.includes(member.participantKey))),
+  }));
+  t.mock.method(GroupReactionParticipant.collection, 'findOneAndDelete', async ({ participantKey }) => {
+    const index = members.findIndex(member => member.participantKey === participantKey);
+    return index === -1 ? null : members.splice(index, 1)[0];
+  });
+  t.mock.method(User.collection, 'find', async () => ({
+    toArray: async () => [{ _id: userId, username: 'Alice', profileImage: '/alice.png' }],
+  }));
+  t.mock.method(GroupReactionConfig.collection, 'findOne', async () => config);
+  t.mock.method(GroupReactionConfig.collection, 'updateOne', async (_filter, update) => {
+    Object.assign(config, update.$set);
+    for (const [key, value] of Object.entries(update.$max || {})) {
+      if (config[key] == null || config[key] < value) config[key] = value;
+    }
+    for (const [key, { authorKey }] of Object.entries(update.$pull || {})) {
+      config[key] = config[key].filter(message => message.authorKey !== authorKey);
+    }
+    return { acknowledged: true };
+  });
+  const payoutRead = t.mock.method(GroupReactionPayout.collection, 'findOne', async () => null);
+  const audit = t.mock.method(Log, 'create', async () => {});
+  const originalSecret = process.env.REACT_INGEST_SECRET;
+  process.env.REACT_INGEST_SECRET = secret;
+  t.after(() => {
+    if (originalSecret === undefined) delete process.env.REACT_INGEST_SECRET;
+    else process.env.REACT_INGEST_SECRET = originalSecret;
+  });
+  const response = () => ({
+    headers: {},
+    statusCode: 200,
+    set(key, value) { this.headers[key] = value; },
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; },
+  });
+  const read = async () => {
+    const res = response();
+    await leaderboard({}, res);
+    assert.equal(res.headers['Cache-Control'], 'no-store');
+    return res.body;
+  };
+  const send = async snapshot => {
+    const body = { dateKey, generatedAt: new Date().toISOString(), participants: [], ...snapshot };
+    const rawBody = JSON.stringify(body);
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const headers = { 'x-ingest-timestamp': timestamp, 'x-ingest-signature': sign(timestamp, rawBody) };
+    const res = response();
+    await ingest({ body, rawBody, get: name => headers[name] }, res);
+    return res.statusCode;
+  };
+  const first = await read();
+  assert.deepEqual(first.topMessagesToday, []);
+  assert.deepEqual(await read(), first);
+  assert.equal(payoutRead.mock.callCount(), 1);
+
+  const message = { authorKey: visible, snippet: 'Hello 20123456789:2@s.whatsapp.net', reacts: 10, dateKey };
+  for (const invalid of [
+    null, Array(11).fill(message), [{ ...message, authorKey: 'invalid' }],
+    [{ ...message, snippet: 'x'.repeat(49) }], [{ ...message, reacts: 1.5 }],
+    [{ ...message, dateKey: '2026-02-30' }],
+  ]) assert.equal(await send({ topMessagesToday: invalid }), 400);
+  assert.equal(await send({
+    topMessagesToday: [
+      message,
+      { authorKey: hidden, snippet: 'Hidden message', reacts: 9 },
+      { authorKey: unknown, snippet: 'Hello +20 (100) 123-4567', reacts: 4 },
+      { authorKey: unknown, snippet: '+20 (100) 123-4567', reacts: 1 },
+    ],
+    topMessagesAllTime: [message],
+  }), 200);
+  const fresh = await read();
+  assert.deepEqual(fresh.topMessagesToday, [{
+    authorKey: visible, displayName: 'Alice', linkedUsername: 'Alice', profileImage: '/alice.png',
+    snippet: 'Hello', reacts: 10, dateKey,
+  }, {
+    authorKey: unknown, displayName: 'Member #2', linkedUsername: '', profileImage: null,
+    snippet: 'Hello', reacts: 4, dateKey: '',
+  }]);
+  assert.deepEqual(fresh.topMessagesAllTime, [fresh.topMessagesToday[0]]);
+  assert.equal(payoutRead.mock.callCount(), 2);
+  await send({ generatedAt: new Date(Date.now() - 1).toISOString(), topMessagesToday: [] });
+  t.mock.timers.tick(1000);
+  await send({});
+  assert.deepEqual((await read()).topMessagesToday, fresh.topMessagesToday);
+
+  const removed = response();
+  await deleteParticipant({ params: { participantKey: visible }, user: { _id: userId } }, removed);
+  assert.deepEqual(removed.body, { deleted: true, participantKey: visible });
+  assert.equal(audit.mock.callCount(), 1);
+  assert.deepEqual((await read()).topMessagesToday.map(entry => entry.authorKey), [unknown]);
+  assert.deepEqual((await read()).topMessagesAllTime, []);
+  t.mock.timers.tick(9000);
+  const midnight = await read();
+  assert.equal(midnight.dateKey, getNextCairoDateKey(dateKey));
+  assert.deepEqual(midnight.topMessagesToday, []);
+});
+
 test('settlement credits tied predictions once and a forced recompute only tops up crowns', async t => {
   t.mock.method(GroupReactionPayout, 'init', async () => {});
   t.mock.method(Bet, 'init', async () => {});
@@ -222,7 +340,7 @@ test('settlement credits tied predictions once and a forced recompute only tops 
   const feed = t.mock.method(ActivityFeed, 'create', async () => {});
 
   let savedPayout;
-  t.mock.method(GroupReactionPayout.collection, 'findOne', async () => savedPayout);
+  t.mock.method(GroupReactionPayout.collection, 'findOne', async () => savedPayout ?? null);
   t.mock.method(GroupReactionPayout.prototype, 'save', async function () { savedPayout = this.toObject(); });
   let todayBet = new Bet({
     title: `Fixture [Auto-Daily ${dateKey}]`, createdBy: a, endTime: getDailyBetEndTime(dateKey),
@@ -240,7 +358,13 @@ test('settlement credits tied predictions once and a forced recompute only tops 
     return [bet];
   });
 
+  let publicStandings;
+  const res = { set() {}, json: body => { publicStandings = body; } };
+  await leaderboard({}, res);
+  assert.equal(publicStandings.yesterdayPayout, null);
   const result = await settleCairoDay(dateKey);
+  await leaderboard({}, res);
+  assert.equal(publicStandings.yesterdayPayout.totalAwarded, 3500);
   assert.equal(result.payout.totalAwarded, 3500);
   assert.ok(result.payout.winners.every(winner => winner.paid));
   assert.equal(result.payout.credits, undefined);

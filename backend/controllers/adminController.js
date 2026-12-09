@@ -313,8 +313,9 @@ exports.updateOptionOdds = async (req, res) => {
 
 exports.listUsers = async (req, res) => {
   try {
-    const users = await User.find({ status: { $ne: 'banned' } })
-      .select("username balance status role")
+    const users = await User.find({})
+      .select("username balance status role isBot profileImage")
+      .sort({ isBot: 1, balance: -1, username: 1 })
       .lean();
     res.json(users);
   } catch (err) {
