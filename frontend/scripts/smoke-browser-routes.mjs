@@ -38,7 +38,7 @@ try {
     }
   };
   const directPaths = [
-    '/RULES///?source=seo', '/ru%6Ces', '/LOGIN/', '/profile/alice%2Fbob',
+    '/RULES///?source=seo', '/ru%6Ces', '/LOGIN/', '/leaderboard', '/reactions', '/profile/alice%2Fbob',
     '/%70rofile/%C3%BC', '/profile/%F0%9F%8E%AE', '/profile/%C0%AF',
     '/missing?source=seo', '/profile/alice/bob', '/%70rofile/%C0%AF',
     '/GAMES/VIRTUAL-PET///?source=seo',

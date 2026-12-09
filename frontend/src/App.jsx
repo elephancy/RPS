@@ -107,7 +107,8 @@ function App() {
                   <Route path="/cookies" element={<Cookies />} />
                   <Route path="/profile/:username" element={<PublicProfile />} />
                   <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
-                  <Route path="/leaderboard" element={<ProtectedRoute><Leaderboard /></ProtectedRoute>} />
+                  <Route path="/leaderboard" element={<Leaderboard />} />
+                  <Route path="/reactions" element={<Leaderboard defaultTab="reactions" />} />
                   <Route path="/admin" element={<ProtectedRoute requireStaff><Admin /></ProtectedRoute>} />
                   <Route path="/bets" element={<ProtectedRoute><Bets /></ProtectedRoute>} />
                   <Route path="/bets/parlay" element={<ProtectedRoute><Parlay /></ProtectedRoute>} />
