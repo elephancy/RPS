@@ -39,9 +39,9 @@ export function routePatterns(path) {
 }
 
 export function renderNginxRouteMap() {
-  return '# Generated from appRoutes.mjs; do not edit.\n' + appRoutes.flatMap(({ path }) => {
+  return '# Generated from appRoutes.mjs; do not edit.\n' + appRoutes.flatMap(({ path, public: isPublic }) => {
     const target = pages[path] || accountPaths.has(path)
-      ? `/_seo/${path === '/' ? 'home' : path.slice(1)}.html` : '/index.html';
+      ? `/_seo/${path === '/' ? 'home' : path.slice(1)}.html` : isPublic ? '/index.html' : '/_seo/private.html';
     // Quoted map keys need escaped backslashes for the Nginx configuration lexer.
     return routePatterns(path).map(pattern => `"~*${pattern.replaceAll('\\', '\\\\')}" ${target};`);
   }).join('\n') + '\n';
