@@ -6,7 +6,8 @@ import { accountPaths, pages } from '../seoMetadata.mjs';
 export default function RouteMetadata() {
   const { pathname } = useLocation();
   useEffect(() => {
-    const route = matchRoutes(appRoutes, pathname)?.at(-1)?.route.path;
+    const match = matchRoutes(appRoutes, pathname)?.at(-1)?.route;
+    const route = match?.path;
     const page = pages[route];
     document.title = page?.[0] ?? (route ? pages['/'][0] : 'Page not found | RPS Arcade');
     const description = document.head.querySelector('meta[name="description"]');
@@ -23,7 +24,7 @@ export default function RouteMetadata() {
       canonical?.remove();
     }
     let robots = document.head.querySelector('meta[name="robots"]');
-    if (!route || accountPaths.has(route)) {
+    if (!match?.public || accountPaths.has(route)) {
       if (!robots) {
         robots = document.createElement('meta');
         robots.name = 'robots';

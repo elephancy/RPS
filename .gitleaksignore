@@ -1,0 +1,2 @@
+# Baseline example has an empty provider key followed by the MARKET_STOCK_LIMIT setting.
+08c1258b6f54940df949b5cfc2e3f96f146a3dc4:backend/.env.example:generic-api-key:13

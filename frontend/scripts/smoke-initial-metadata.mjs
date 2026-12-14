@@ -15,6 +15,8 @@ for (const [path, title] of [
   const html = await response.text();
   assert.equal(response.status, 200, path);
   assert.ok(response.headers.get('content-security-policy'), path);
+  assert.ok(html.includes('<nav aria-label="Public pages">'), path);
+  assert.ok(html.includes('<h1>'), path);
   assert.ok(html.includes(`<title>${title}</title>`), path);
   assert.ok(html.includes(`rel="canonical" href="https://rps.elfeel.me${path}"`), path);
 }
@@ -80,7 +82,7 @@ for (const path of routeCases) {
     assert.ok(response.headers.get('content-security-policy'), path);
     if (method === 'HEAD') continue;
     const html = await response.text();
-    const noindex = !route || accountPaths.has(route);
+    const noindex = !appRoutes.find(candidate => candidate.path === route)?.public || accountPaths.has(route);
     assert.equal(html.includes('name="robots" content="noindex,follow"'), noindex, path);
     assert.equal(html.includes('rel="canonical"'), Boolean(pages[route]), path);
     if (pages[route]) assert.ok(html.includes(`href="https://rps.elfeel.me${route}"`), path);

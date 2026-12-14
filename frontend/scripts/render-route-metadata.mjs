@@ -14,6 +14,10 @@ if (/<link\b[^>]*rel="canonical"|<meta\b[^>]*name="robots"/i.test(shell)) {
 
 const escape = (value) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 await mkdir('build/_seo', { recursive: true });
+// React replaces this small, navigable overview when it mounts.
+const navigation = Object.entries(pages).map(([path, [label]]) =>
+  `<a href="${path}">${escape(label.split(' | ')[0])}</a>`).join(' · ');
+await writeFile('build/_seo/private.html', shell.replace('</head>', '<meta name="robots" content="noindex,follow" /></head>'));
 for (const path of [...Object.keys(pages), ...accountPaths]) {
   const [pageTitle, pageDescription] = pages[path] ?? pages['/'];
   const directive = pages[path]
@@ -21,7 +25,9 @@ for (const path of [...Object.keys(pages), ...accountPaths]) {
     : '<meta name="robots" content="noindex,follow" />';
   const html = shell.replace(title, `<title>${escape(pageTitle)}</title>`)
     .replace(description, `<meta name="description" content="${escape(pageDescription)}" />\n    ${directive}`);
-  await writeFile(`build/_seo/${path === '/' ? 'home' : path.slice(1)}.html`, html);
+  const initial = pages[path] ? html.replace('<div id="root"></div>',
+    `<div id="root"><main><h1>${escape(pageTitle.split(' | ')[0])}</h1><p>${escape(pageDescription)}</p><nav aria-label="Public pages">${navigation}</nav></main></div>`) : html;
+  await writeFile(`build/_seo/${path === '/' ? 'home' : path.slice(1)}.html`, initial);
 }
 await writeFile('build/_seo/not-found.html', shell
   .replace(title, '<title>Page not found | RPS Arcade</title>')
