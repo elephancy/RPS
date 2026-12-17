@@ -35,7 +35,7 @@
     "postcss": "^8.5.3",
     "prettier": "^3.3.3",
     "tailwindcss": "4.3.3",
-    "vite": "8.1.6"
+    "vite": "8.4.4"
   },
   "scripts": {
     "dev": "vite",
