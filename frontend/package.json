@@ -15,7 +15,7 @@
     "axios": "^1.8.4",
     "canvas-confetti": "^1.9.3",
     "framer-motion": "^12.7.4",
-    "lucide-react": "^0.488.0",
+    "lucide-react": "^1.87.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-hot-toast": "^2.5.2",
